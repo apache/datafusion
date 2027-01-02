@@ -175,8 +175,8 @@ impl CacheKey for FileMetadataCacheKey {
 /// example `s3://bucket`) that selects the store. This keeps, for example,
 /// `s3://bucket-a/t/x.parquet` and `s3://bucket-b/t/x.parquet` apart.
 ///
-/// Any credentials in the [`ObjectStoreUrl`] are dropped, since they do not
-/// select a different store, and the key may be displayed.
+/// The username is retained to distinguish storage namespaces, such as ABFS
+/// containers. Passwords are dropped because the key may be displayed.
 ///
 /// [`FileMetadataCache`]: cache_manager::FileMetadataCache
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
@@ -190,12 +190,12 @@ impl FileMetadataCacheKey {
     /// `object_store_url`.
     pub fn new(object_store_url: &ObjectStoreUrl, path: Path) -> Self {
         Self {
-            object_store_url: object_store_url.without_credentials(),
+            object_store_url: object_store_url.without_password(),
             path,
         }
     }
 
-    /// The URL of the object store holding the file, without credentials.
+    /// The URL of the object store holding the file, without a password.
     pub fn object_store_url(&self) -> &ObjectStoreUrl {
         &self.object_store_url
     }

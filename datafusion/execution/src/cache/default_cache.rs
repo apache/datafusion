@@ -420,12 +420,20 @@ mod tests {
 
     #[test]
     fn test_file_metadata_cache_key_includes_object_store() {
+        check_file_metadata_cache_store_isolation("s3://bucket-a", "s3://bucket-b");
+        check_file_metadata_cache_store_isolation(
+            "abfss://a@account.dfs.core.windows.net",
+            "abfss://b@account.dfs.core.windows.net",
+        );
+    }
+
+    fn check_file_metadata_cache_store_isolation(store_a: &str, store_b: &str) {
         let cache: Arc<FileMetadataCache> = Arc::new(DefaultCache::new(1024 * 1024));
 
         // Same path, size and last modified time in two different stores
         let object_meta = create_test_object_meta("t/x.parquet", 1024);
-        let url_a = ObjectStoreUrl::parse("s3://bucket-a").unwrap();
-        let url_b = ObjectStoreUrl::parse("s3://bucket-b").unwrap();
+        let url_a = ObjectStoreUrl::parse(store_a).unwrap();
+        let url_b = ObjectStoreUrl::parse(store_b).unwrap();
         let key_a = FileMetadataCacheKey::new(&url_a, object_meta.location.clone());
         let key_b = FileMetadataCacheKey::new(&url_b, object_meta.location.clone());
         assert_ne!(key_a, key_b);
@@ -463,18 +471,20 @@ mod tests {
 
         // The same store, through an equal but separately built URL, still hits
         let key_a_again = FileMetadataCacheKey::new(
-            &ObjectStoreUrl::parse("s3://bucket-a/").unwrap(),
+            &ObjectStoreUrl::parse(format!("{store_a}/")).unwrap(),
             Path::from("t/x.parquet"),
         );
         assert_eq!(cached_metadata(&key_a_again), "metadata_a");
 
-        // Credentials do not select a different store and are not kept
-        let key_a_with_credentials = FileMetadataCacheKey::new(
-            &ObjectStoreUrl::parse("s3://user:secret@bucket-a").unwrap(),
+        // Passwords do not select a different store and are not kept
+        let mut url_with_password = url::Url::parse(store_a).unwrap();
+        url_with_password.set_password(Some("secret")).unwrap();
+        let key_a_with_password = FileMetadataCacheKey::new(
+            &ObjectStoreUrl::parse(url_with_password.as_str()).unwrap(),
             Path::from("t/x.parquet"),
         );
-        assert_eq!(key_a_with_credentials, key_a);
-        assert_eq!(cached_metadata(&key_a_with_credentials), "metadata_a");
+        assert_eq!(key_a_with_password, key_a);
+        assert_eq!(cached_metadata(&key_a_with_password), "metadata_a");
 
         // Keys list and display with their object store
         let mut listed: Vec<String> = cache
@@ -485,7 +495,10 @@ mod tests {
         listed.sort();
         assert_eq!(
             listed,
-            vec!["s3://bucket-a/t/x.parquet", "s3://bucket-b/t/x.parquet"]
+            vec![
+                format!("{store_a}/t/x.parquet"),
+                format!("{store_b}/t/x.parquet")
+            ]
         );
 
         // Removing one store's entry leaves the other
