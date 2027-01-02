@@ -48,8 +48,8 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err,
-    plan_err, qualified_name,
+    Column, DFSchema, ExprSchema, Result, ScalarValue, assert_eq_or_internal_err,
+    internal_err, plan_err, qualified_name,
 };
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
@@ -604,16 +604,34 @@ fn infer_join_predicates(
 
     let join_type = join.join_type;
 
+    let float_join_cols: HashSet<&Column> = join_col_keys
+        .iter()
+        .filter(|(l, r)| {
+            join.left
+                .schema()
+                .field_from_column(l)
+                .is_ok_and(|f| f.data_type().is_floating())
+                || join
+                    .right
+                    .schema()
+                    .field_from_column(r)
+                    .is_ok_and(|f| f.data_type().is_floating())
+        })
+        .flat_map(|(l, r)| [*l, *r])
+        .collect();
+
     let mut inferred_predicates = InferredPredicates::new(join_type);
 
     infer_join_predicates_from_predicates(
         &join_col_keys,
+        &float_join_cols,
         predicates,
         &mut inferred_predicates,
     )?;
 
     infer_join_predicates_from_on_filters(
         &join_col_keys,
+        &float_join_cols,
         join_type,
         on_filters,
         &mut inferred_predicates,
@@ -674,11 +692,13 @@ impl InferredPredicates {
 /// * `inferred_predicates` the inferred results
 fn infer_join_predicates_from_predicates(
     join_col_keys: &[(&Column, &Column)],
+    float_join_cols: &HashSet<&Column>,
     predicates: &[Expr],
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     infer_join_predicates_impl::<true, true>(
         join_col_keys,
+        float_join_cols,
         predicates,
         inferred_predicates,
     )
@@ -697,6 +717,7 @@ fn infer_join_predicates_from_predicates(
 /// * `inferred_predicates` the inferred results
 fn infer_join_predicates_from_on_filters(
     join_col_keys: &[(&Column, &Column)],
+    float_join_cols: &HashSet<&Column>,
     join_type: JoinType,
     on_filters: &[Expr],
     inferred_predicates: &mut InferredPredicates,
@@ -705,12 +726,14 @@ fn infer_join_predicates_from_on_filters(
         JoinType::Full | JoinType::LeftAnti | JoinType::RightAnti => Ok(()),
         JoinType::Inner => infer_join_predicates_impl::<true, true>(
             join_col_keys,
+            float_join_cols,
             on_filters,
             inferred_predicates,
         ),
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftMark => {
             infer_join_predicates_impl::<true, false>(
                 join_col_keys,
+                float_join_cols,
                 on_filters,
                 inferred_predicates,
             )
@@ -718,6 +741,7 @@ fn infer_join_predicates_from_on_filters(
         JoinType::Right | JoinType::RightSemi | JoinType::RightMark => {
             infer_join_predicates_impl::<false, true>(
                 join_col_keys,
+                float_join_cols,
                 on_filters,
                 inferred_predicates,
             )
@@ -745,6 +769,7 @@ fn infer_join_predicates_impl<
     const ENABLE_RIGHT_TO_LEFT: bool,
 >(
     join_col_keys: &[(&Column, &Column)],
+    float_join_cols: &HashSet<&Column>,
     input_predicates: &[Expr],
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
@@ -770,10 +795,84 @@ fn infer_join_predicates_impl<
             continue;
         }
 
+        // Floating-point equality treats -0.0 and 0.0 as equal even though their
+        // bit patterns differ, so expressions like `1.0 / x` or `CAST(x AS VARCHAR)`
+        // can distinguish joined keys. Only infer across a float join key when every
+        // occurrence of that key is a direct operand of a value-preserving operator.
+        let replaced_float_cols: HashSet<&Column> = join_cols_to_replace
+            .keys()
+            .copied()
+            .filter(|col| float_join_cols.contains(*col))
+            .collect();
+        if !replaced_float_cols.is_empty()
+            && !is_float_key_inference_safe(predicate, &replaced_float_cols)
+        {
+            continue;
+        }
+
         inferred_predicates
             .try_build_predicate(predicate.clone(), &join_cols_to_replace)?;
     }
     Ok(())
+}
+
+fn is_float_key_inference_safe(expr: &Expr, float_cols: &HashSet<&Column>) -> bool {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::And | Operator::Or => {
+                is_float_key_inference_safe(left, float_cols)
+                    && is_float_key_inference_safe(right, float_cols)
+            }
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom => {
+                is_safe_float_operand(left, float_cols)
+                    && is_safe_float_operand(right, float_cols)
+            }
+            _ => !references_any_float_col(expr, float_cols),
+        },
+        Expr::Not(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsNotUnknown(inner) => is_float_key_inference_safe(inner, float_cols),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+            is_safe_float_operand(inner, float_cols)
+        }
+        Expr::Between(between) => {
+            is_safe_float_operand(&between.expr, float_cols)
+                && is_safe_float_operand(&between.low, float_cols)
+                && is_safe_float_operand(&between.high, float_cols)
+        }
+        Expr::InList(in_list) => {
+            is_safe_float_operand(&in_list.expr, float_cols)
+                && in_list
+                    .list
+                    .iter()
+                    .all(|item| is_safe_float_operand(item, float_cols))
+        }
+        _ => !references_any_float_col(expr, float_cols),
+    }
+}
+
+fn is_safe_float_operand(expr: &Expr, float_cols: &HashSet<&Column>) -> bool {
+    match expr {
+        Expr::Column(col) if float_cols.contains(col) => true,
+        _ => !references_any_float_col(expr, float_cols),
+    }
+}
+
+fn references_any_float_col(expr: &Expr, float_cols: &HashSet<&Column>) -> bool {
+    expr.column_refs()
+        .iter()
+        .any(|col| float_cols.contains(*col))
 }
 
 /// Whether `expr` depends on any of the columns named in `names`.
@@ -6233,5 +6332,70 @@ mod tests {
             ],
         );
         Ok(())
+    }
+
+    fn float_join_plan(filter: Expr) -> Result<LogicalPlan> {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("x", DataType::Float64, false),
+        ]);
+        let left = table_scan(Some("a"), &schema, None)?.build()?;
+        let right = table_scan(Some("b"), &schema, None)?.build()?;
+        LogicalPlanBuilder::from(left)
+            .join(
+                right,
+                JoinType::Inner,
+                (vec![Column::from_name("x")], vec![Column::from_name("x")]),
+                None,
+            )?
+            .filter(filter)?
+            .build()
+    }
+
+    #[test]
+    fn join_float_key_does_not_infer_reciprocal_filter() -> Result<()> {
+        let filter = (lit(1.0_f64) / col("a.x")).lt(lit(0.0_f64));
+        let plan = float_join_plan(filter)?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: a.x = b.x
+          TableScan: a, full_filters=[Float64(1) / a.x < Float64(0)]
+          TableScan: b
+        "
+        )
+    }
+
+    #[test]
+    fn join_float_key_does_not_infer_mixed_direct_and_derived_filter() -> Result<()> {
+        let filter = col("a.x").lt(lit(1.0_f64) / col("a.x"));
+        let plan = float_join_plan(filter)?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: a.x = b.x
+          TableScan: a, full_filters=[a.x < Float64(1) / a.x]
+          TableScan: b
+        "
+        )
+    }
+
+    #[test]
+    fn join_float_key_infers_direct_comparisons_between_in_and_null_checks() -> Result<()>
+    {
+        let filter = col("a.x")
+            .gt(lit(1.0_f64))
+            .and(col("a.x").between(lit(1.0_f64), lit(5.0_f64)))
+            .and(col("a.x").in_list(vec![lit(1.0_f64), lit(2.0_f64)], false))
+            .and(col("a.x").is_not_null());
+        let plan = float_join_plan(filter)?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Inner Join: a.x = b.x
+          TableScan: a, full_filters=[a.x > Float64(1), a.x BETWEEN Float64(1) AND Float64(5), a.x IN ([Float64(1), Float64(2)]), a.x IS NOT NULL]
+          TableScan: b, full_filters=[b.x > Float64(1), b.x BETWEEN Float64(1) AND Float64(5), b.x IN ([Float64(1), Float64(2)]), b.x IS NOT NULL]
+        "
+        )
     }
 }
