@@ -1764,6 +1764,39 @@ SELECT * FROM reversed_with_order_parquet ORDER BY id ASC;
 8 800
 9 900
 
+# Test 6.3: An inexact TopK pushdown into the first branch must still let
+# the window in the second branch read the files in id order without a sort.
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT id, value FROM overlap_parquet
+UNION ALL
+SELECT id, CAST(row_number() OVER (ORDER BY id) AS INT) FROM reversed_with_order_parquet
+ORDER BY id, value DESC LIMIT 3;
+----
+physical_plan
+01)SortPreservingMergeExec: [id@0 ASC NULLS LAST, value@1 DESC], fetch=3
+02)--SortExec: TopK(fetch=3), expr=[id@0 ASC NULLS LAST, value@1 DESC], preserve_partitioning=[true]
+03)----UnionExec
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/overlap/file_x.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/overlap/file_y.parquet]]}, projection=[id, value], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[id@0 ASC NULLS LAST, value@1 DESC], dynamic_rg_pruning=eligible
+05)------ProjectionExec: expr=[id@0 as id, CAST(CAST(row_number() ORDER BY [reversed_with_order_parquet.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) AS Int32;N) as value]
+06)--------BoundedWindowAggExec: wdw=[row_number() ORDER BY [reversed_with_order_parquet.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [reversed_with_order_parquet.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+07)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/c_low.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/b_mid.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/sort_pushdown/reversed/a_high.parquet]]}, projection=[id], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+query II
+SELECT id, value FROM overlap_parquet
+UNION ALL
+SELECT id, CAST(row_number() OVER (ORDER BY id) AS INT) FROM reversed_with_order_parquet
+ORDER BY id, value DESC LIMIT 3;
+----
+1 100
+1 1
+2 200
+
 # Test 7: Correctly ordered multi-file single group (positive case)
 # Files are in CORRECT inter-file order within a single group.
 # The validation should PASS and SortExec should be eliminated.
