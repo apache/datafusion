@@ -1206,12 +1206,7 @@ fn handle_hash_join(
         })
         .collect();
 
-    let column_indices = plan.column_indices();
-    let projected_indices: Vec<_> = if let Some(projection) = plan.projection.as_ref() {
-        projection.iter().map(|&i| &column_indices[i]).collect()
-    } else {
-        column_indices.iter().collect()
-    };
+    let projected_indices = plan.output_column_indices();
     let all_from_right_child = all_indices.iter().all(|i| {
         projected_indices
             .get(*i)
