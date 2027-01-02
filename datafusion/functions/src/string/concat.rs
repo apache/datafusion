@@ -12,6 +12,7 @@ use crate::strings::{
 };
 use arrow::array::Array;
 use arrow::datatypes::DataType;
+use datafusion_common::types::NativeType;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, internal_err, plan_err,
 };
@@ -262,16 +263,17 @@ pub(crate) fn deduce_return_type(arg_types: &[DataType]) -> DataType {
 /// Coerce all arguments to the widest type within the binary / string family
 pub(crate) fn coerce_arg_types(arg_types: &[DataType]) -> Result<Vec<DataType>> {
     let has_binary = arg_types.iter().any(|dt| dt.is_binary());
-    let has_string = arg_types.iter().any(|dt| dt.is_string());
-    if has_binary && has_string {
-        // Mixed string+binary: coerce everything to the widest string type
-        // This behaviour is seen for Spark, DuckDB
-        Ok(vec![widest_string_type(arg_types); arg_types.len()])
-    } else if has_binary {
+    // NativeType looks through dictionary and run-end encoding
+    let all_binary = arg_types
+        .iter()
+        .map(NativeType::from)
+        .all(|t| t.is_binary() || t.is_null());
+    if has_binary && all_binary {
         // Pure binary+binary concatenation: coerce to the widest binary type
         Ok(vec![widest_binary_type(arg_types); arg_types.len()])
     } else {
-        // Pure string+string concatenation: coerce to the widest string type
+        // Anything else: coerce everything to the widest string type
+        // This behaviour is seen for Spark, DuckDB
         Ok(vec![widest_string_type(arg_types); arg_types.len()])
     }
 }

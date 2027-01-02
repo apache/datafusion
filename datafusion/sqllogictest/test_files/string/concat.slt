@@ -60,6 +60,36 @@ SELECT concat(arrow_cast('hello', 'Utf8'), arrow_cast(' world', 'Binary')), arro
 ----
 hello world Utf8
 
+# Binary mixed with any other type is also a string, so a number keeps its text form
+query TT
+SELECT concat(x'6162', 1), arrow_typeof(concat(x'6162', 1));
+----
+ab1 Utf8
+
+query TT
+SELECT concat_ws(x'7c', x'6162', arrow_cast(1, 'Int8'), 1.5, true, DATE '2024-01-01'), arrow_typeof(concat_ws(x'7c', x'6162', arrow_cast(1, 'Int8'), 1.5, true, DATE '2024-01-01'));
+----
+ab|1|1.5|true|2024-01-01 Utf8
+
+query T
+SELECT concat(column1, column2) FROM VALUES (x'6162', 1), (x'63', NULL), (NULL, 65);
+----
+ab1
+c
+65
+
+# Dictionary and run-end encoded binary count as binary, and NULL fits any type
+query ?T
+SELECT concat(b, d, r, NULL), arrow_typeof(concat(b, d, r, NULL))
+FROM (
+  SELECT
+    x'61ff' AS b,
+    arrow_cast(x'62fe', 'Dictionary(Int32, Binary)') AS d,
+    arrow_cast(x'63', 'RunEndEncoded("run_ends": non-null Int32, "values": Binary)') AS r
+);
+----
+61ff62fe63 Binary
+
 # binary separator is allowed for string arguments
 query TT
 SELECT concat_ws(x'7c', 'hello', 'world'), arrow_typeof(concat_ws(x'7c', 'hello', 'world'));
