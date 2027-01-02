@@ -11,14 +11,15 @@ use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
 use datafusion_common::HashMap;
 use datafusion_datasource::PartitionedFile;
-use datafusion_execution::cache::cache_manager::FileMetadata;
-use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::cache::cache_manager::{
+    CachedFileMetadataEntry, FileMetadata, FileMetadataCache, FileMetadataCacheKey,
+};
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::TryFutureExt;
 use futures::future::BoxFuture;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
@@ -164,6 +165,43 @@ impl CachedParquetFileReaderFactory {
             object_store_url,
             metadata_cache,
         }
+    }
+
+    /// Promote the metadata read by this opener if its original cache entry
+    /// is still current and the complete page index fits in the cache.
+    pub(crate) fn promote_page_index(
+        &self,
+        object_meta: &ObjectMeta,
+        original: &Arc<ParquetMetaData>,
+        metadata: Arc<ParquetMetaData>,
+    ) {
+        use crate::metadata::CachedParquetMetaData;
+
+        // Offset-only indexes are useful to this reader, but not as a shared upgrade.
+        if !metadata
+            .page_index()
+            .is_some_and(|index| index.is_complete())
+        {
+            return;
+        }
+        let key = FileMetadataCacheKey::new(
+            &self.object_store_url,
+            object_meta.location.clone(),
+        );
+        let entry = CachedFileMetadataEntry::new(
+            object_meta.clone(),
+            Arc::new(CachedParquetMetaData::new(metadata)),
+        );
+        self.metadata_cache.replace_if(&key, entry, &|current| {
+            current.is_valid_for(object_meta)
+                && current
+                    .file_metadata
+                    .as_any()
+                    .downcast_ref::<CachedParquetMetaData>()
+                    .is_some_and(|cached| {
+                        Arc::ptr_eq(original, cached.parquet_metadata())
+                    })
+        });
     }
 }
 

@@ -37,6 +37,7 @@ use url::Url;
 // Tests are in submodules
 mod bloom_filter_io;
 mod filter_pushdown_io;
+mod page_index_cache_io;
 mod page_pruning_io;
 mod row_group_pruning_io;
 mod topk_io;
@@ -315,6 +316,7 @@ struct InstrumentedObjectStore {
     events: Arc<Mutex<Vec<String>>>,
     /// Number of requests made to the store (reset for each query)
     requests: Arc<AtomicUsize>,
+    fixed_last_modified: bool,
 }
 
 impl InstrumentedObjectStore {
@@ -324,6 +326,7 @@ impl InstrumentedObjectStore {
         file_size: u64,
         events: Arc<Mutex<Vec<String>>>,
         requests: Arc<AtomicUsize>,
+        fixed_last_modified: bool,
     ) -> Self {
         Self {
             inner,
@@ -331,6 +334,7 @@ impl InstrumentedObjectStore {
             file_size,
             events,
             requests,
+            fixed_last_modified,
         }
     }
 
@@ -394,7 +398,11 @@ impl ObjectStore for InstrumentedObjectStore {
     ) -> object_store::Result<GetResult> {
         if options.head {
             self.record_head_request();
-            return self.inner.get_opts(location, options).await;
+            let mut result = self.inner.get_opts(location, options).await?;
+            if self.fixed_last_modified {
+                result.meta.last_modified = chrono::DateTime::UNIX_EPOCH;
+            }
+            return Ok(result);
         }
         let range = match &options.range {
             Some(GetRange::Bounded(r)) => r.start..r.end,
@@ -487,8 +495,18 @@ impl ParquetIoTest {
     /// to declare a table schema that differs from the file schema.
     pub(crate) async fn new_with_options(
         file_bytes: Bytes,
+        config: SessionConfig,
+        options: ParquetReadOptions<'_>,
+    ) -> Self {
+        Self::new_with_metadata(file_bytes, config, options, false).await
+    }
+
+    /// Optionally hold the HEAD timestamp fixed to model a store with coarse timestamps.
+    async fn new_with_metadata(
+        file_bytes: Bytes,
         mut config: SessionConfig,
         options: ParquetReadOptions<'_>,
+        fixed_last_modified: bool,
     ) -> Self {
         let file_size = file_bytes.len() as u64;
         let layout = ParquetFileLayout::new(&file_bytes);
@@ -513,6 +531,7 @@ impl ParquetIoTest {
             file_size,
             Arc::clone(&events),
             Arc::clone(&requests),
+            fixed_last_modified,
         ));
 
         let ctx = SessionContext::new_with_config(config);
@@ -550,6 +569,20 @@ impl ParquetIoTest {
             .cache_manager
             .get_file_metadata_cache()
             .clear();
+        self.query_with_cached_metadata_and_batches(sql).await
+    }
+
+    /// Like [`Self::query`], but keeps the file metadata cached by earlier
+    /// queries, so the output shows the I/O of a warm read.
+    async fn query_with_cached_metadata(&self, sql: &str) -> String {
+        self.query_with_cached_metadata_and_batches(sql).await.0
+    }
+
+    /// Returns the trace and batches from the same execution without clearing the cache.
+    async fn query_with_cached_metadata_and_batches(
+        &self,
+        sql: &str,
+    ) -> (String, Vec<RecordBatch>) {
         self.events.lock().unwrap().clear();
         self.requests.store(0, Ordering::SeqCst);
 

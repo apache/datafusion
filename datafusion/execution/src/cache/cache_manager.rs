@@ -252,7 +252,7 @@ pub trait FileMetadata: Any + Send + Sync {
 /// Cached file metadata entry with validation information.
 #[derive(Clone)]
 pub struct CachedFileMetadataEntry {
-    /// File metadata used for cache validation (size, last_modified).
+    /// Object metadata used to validate that the cached file has not changed.
     pub meta: ObjectMeta,
     /// The cached file metadata.
     pub file_metadata: Arc<dyn FileMetadata>,
@@ -273,10 +273,10 @@ impl CachedFileMetadataEntry {
         }
     }
 
-    /// Check if this cached entry is still valid for the given metadata.
+    /// Check if the store still reports the same path, size, timestamp, ETag,
+    /// and version. Missing validators on only one side cause a cache miss.
     pub fn is_valid_for(&self, current_meta: &ObjectMeta) -> bool {
-        self.meta.size == current_meta.size
-            && self.meta.last_modified == current_meta.last_modified
+        &self.meta == current_meta
     }
 }
 
