@@ -1017,6 +1017,61 @@ mod tests {
         Ok(())
     }
 
+    /// The logical CAST reports the nullability that the physical CAST gives
+    /// physical operators, such as `ProjectionExec`, for their output schemas.
+    #[test]
+    fn test_cast_lowering_preserves_nullability() -> Result<()> {
+        let uuid = Metadata::new().with(EXTENSION_TYPE_NAME_KEY, "arrow.uuid");
+        for input_nullable in [false, true] {
+            let schema =
+                Schema::new(vec![Field::new("a", DataType::Binary, input_nullable)]);
+            let df_schema = DFSchema::try_from(schema.clone())?;
+            for target_nullable in [false, true] {
+                // Metadata or a name makes a target field explicit. The last target
+                // is storage-type-only when it is nullable, and a non-nullable target
+                // does not remove nulls, so it keeps the input's nullability.
+                for (target_field, expected) in [
+                    (
+                        Field::new("", DataType::FixedSizeBinary(16), target_nullable)
+                            .with_metadata(uuid.clone()),
+                        input_nullable || target_nullable,
+                    ),
+                    (
+                        Field::new("target", DataType::Utf8, target_nullable),
+                        input_nullable || target_nullable,
+                    ),
+                    (
+                        Field::new("", DataType::Utf8, target_nullable),
+                        input_nullable,
+                    ),
+                ] {
+                    let case = format!(
+                        "input nullable = {input_nullable}, target field = {target_field:?}"
+                    );
+                    let expr = Expr::Cast(Cast::new_from_field(
+                        Box::new(col("a")),
+                        Arc::new(target_field),
+                    ));
+                    let physical = lower_cast_expr(&expr, &schema)?;
+                    let (_, logical) = expr.to_field(&df_schema)?;
+                    assert_eq!(logical.is_nullable(), expected, "logical field, {case}");
+                    assert_eq!(
+                        expr.nullable(&df_schema)?,
+                        expected,
+                        "logical nullable, {case}"
+                    );
+                    assert_eq!(
+                        physical.nullable(&schema)?,
+                        expected,
+                        "physical nullable, {case}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// The physical CASE reports the same field metadata as the logical CASE
     #[test]
     fn test_case_lowering_preserves_field_metadata() -> Result<()> {
