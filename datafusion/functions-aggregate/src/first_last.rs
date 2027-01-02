@@ -57,6 +57,22 @@ use state::{BytesValueState, GenericValueState, PrimitiveValueState, ValueState}
 create_func!(FirstValue, first_value_udaf);
 create_func!(LastValue, last_value_udaf);
 
+fn unique_groups(selection: GroupSelection<'_>) -> (Vec<usize>, Option<UInt64Array>) {
+    let mut groups = Vec::new();
+    let mut indices = Vec::with_capacity(selection.len());
+    let mut selected_groups = HashMap::new();
+    for group_idx in selection.iter() {
+        let selected_idx = *selected_groups.entry(group_idx).or_insert_with(|| {
+            let selected_idx = groups.len() as u64;
+            groups.push(group_idx);
+            selected_idx
+        });
+        indices.push(selected_idx);
+    }
+    let indices = (groups.len() != selection.len()).then(|| UInt64Array::from(indices));
+    (groups, indices)
+}
+
 /// Returns the first value in a group of values.
 pub fn first_value(expression: Expr, order_by: Vec<SortExpr>) -> Expr {
     first_value_udaf()
@@ -1028,30 +1044,40 @@ impl GroupOrderings {
             Self::Rows(r) => r.len(),
             Self::Scalars(s) => s.rows.len(),
         })?;
-        match self {
+        let (groups, indices) = unique_groups(selection);
+        let unique_selection =
+            GroupSelection::try_from_indices(&groups, selection.total_num_groups())?;
+        let arrays = match self {
             Self::Rows(r) => decode_rows(
                 &r.converter,
                 &r.dtypes,
-                selection.iter().map(|group_idx| r.get(group_idx)),
-            ),
+                unique_selection.iter().map(|group_idx| r.get(group_idx)),
+            )?,
             Self::Scalars(s) => s
                 .default
                 .iter()
                 .enumerate()
                 .map(|(col, default)| {
-                    if selection.is_empty() {
+                    if unique_selection.is_empty() {
                         return Ok(new_empty_array(&default.data_type()));
                     }
                     if matches!(default, ScalarValue::Dictionary(..)) {
-                        return s.select_dictionary(col, selection);
+                        return s.select_dictionary(col, unique_selection);
                     }
                     ScalarValue::iter_to_array(
-                        selection
+                        unique_selection
                             .iter()
                             .map(|group_idx| s.rows[group_idx][col].clone()),
                     )
                 })
+                .collect::<Result<Vec<_>>>()?,
+        };
+        match indices {
+            Some(indices) => arrays
+                .iter()
+                .map(|array| Ok(compute::take(array.as_ref(), &indices, None)?))
                 .collect(),
+            None => Ok(arrays),
         }
     }
 
@@ -2907,6 +2933,51 @@ mod tests {
             int64_values(&full[0]),
             vec![Some(11), Some(21), Some(30), None]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn preserving_reads_with_repeated_groups_and_nested_dictionary() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int8Array, StringViewArray, StructArray};
+
+        let dictionary_type =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8View));
+        let field = Arc::new(Field::new("d", dictionary_type, true));
+        let value_type = DataType::Struct(vec![Arc::clone(&field)].into());
+        let schema = Schema::new(vec![Field::new("v", value_type, true)]);
+        let exprs = [col("v", &schema)?];
+        let expr_fields = [exprs[0].return_field(&schema)?];
+        let udaf = first_value_udaf();
+        let mut accumulator = udaf.create_groups_accumulator(AccumulatorArgs {
+            return_field: udaf.return_field(&expr_fields)?,
+            schema: &schema,
+            expr_fields: &expr_fields,
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "first_value(v)",
+            is_distinct: false,
+            exprs: &exprs,
+        })?;
+
+        for group in 0..2 {
+            let values = StringViewArray::from_iter_values(
+                (0..20).map(|i| format!("{group}-{i}")),
+            );
+            let dictionary = DictionaryArray::<Int8Type>::new(
+                Int8Array::from(vec![0]),
+                Arc::new(values),
+            );
+            let batch: ArrayRef = Arc::new(StructArray::from(vec![(
+                Arc::clone(&field),
+                Arc::new(dictionary) as ArrayRef,
+            )]));
+            accumulator.update_batch(&[batch], &[group], None, group + 1)?;
+        }
+
+        let selection = GroupSelection::try_from_indices(&[0, 1, 0, 1, 0, 1, 0], 2)?;
+        assert_eq!(accumulator.evaluate_preserving(selection)?.len(), 7);
+        assert_eq!(accumulator.state_preserving(selection)?[0].len(), 7);
         Ok(())
     }
 
