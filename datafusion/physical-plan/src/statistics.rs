@@ -354,7 +354,7 @@ impl StatisticsContext {
     /// let stats = Statistics {
     ///     num_rows: Precision::Exact(1000),
     ///     total_byte_size: Precision::Absent,
-    ///     column_statistics: vec![ColumnStatistics::new_unknown(); 2],
+    ///     column_statistics: vec![ColumnStatistics::new_unknown(); 2].into(),
     /// };
     /// let plan = StatisticsExec::new(stats, schema);
     ///
@@ -832,7 +832,7 @@ mod tests {
             Statistics {
                 num_rows: Precision::Exact(num_rows),
                 total_byte_size: Precision::Absent,
-                column_statistics: col_stats,
+                column_statistics: col_stats.into(),
             },
             schema,
         ))

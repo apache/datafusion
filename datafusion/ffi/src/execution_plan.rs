@@ -1102,7 +1102,8 @@ pub mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Inexact(6),
                 byte_size: Precision::Exact(28),
-            }],
+            }]
+            .into(),
         };
         (schema, statistics)
     }

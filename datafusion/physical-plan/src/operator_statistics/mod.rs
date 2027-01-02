@@ -599,7 +599,7 @@ fn rescale_null_counts(stats: &mut Statistics, new_num_rows: Precision<usize>) {
     if old_rows == new_num_rows {
         return;
     }
-    for column_stats in &mut stats.column_statistics {
+    for (_, column_stats) in stats.column_statistics.iter_known_mut() {
         column_stats.null_count = match (
             column_stats.null_count,
             old_rows.get_value(),
@@ -697,7 +697,7 @@ impl StatisticsProvider for FilterStatisticsProvider {
             && filtered_rows < orig_rows
         {
             let selectivity = filtered_rows as f64 / orig_rows as f64;
-            for (idx, col_stat) in stats.column_statistics.iter_mut().enumerate() {
+            for (idx, col_stat) in stats.column_statistics.iter_known_mut() {
                 // Skip the `IS NOT NULL` column, whose values all survive, and
                 // an exact zero, which cannot shrink.
                 if all_values_kept == Some(idx)
@@ -1251,6 +1251,7 @@ mod tests {
         ReplaceChildrenOptions, SendableRecordBatchStream,
     };
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::ColumnStatisticsMap;
     use datafusion_common::stats::Precision;
     use datafusion_common::{
         ColumnStatistics, ScalarValue, assert_contains, internal_err,
@@ -1296,14 +1297,14 @@ mod tests {
             Self::with_column_stats(
                 schema,
                 num_rows,
-                vec![ColumnStatistics::new_unknown(); num_cols],
+                vec![ColumnStatistics::new_unknown(); num_cols].into(),
             )
         }
 
         fn with_column_stats(
             schema: Arc<Schema>,
             num_rows: Precision<usize>,
-            column_statistics: Vec<ColumnStatistics>,
+            column_statistics: ColumnStatisticsMap,
         ) -> Self {
             let eq_properties = EquivalenceProperties::new(Arc::clone(&schema));
             let cache = Arc::new(PlanProperties::new(
@@ -1925,7 +1926,8 @@ mod tests {
                             max_value: Exact(ScalarValue::Int32(Some(50))),
                             sum_value: Exact(ScalarValue::Int64(Some(1000))),
                             ..Default::default()
-                        }],
+                        }]
+                        .into(),
                     ));
                 for fetch in [None, Some(10)] {
                     let filter = FilterExecBuilder::new(
@@ -1969,7 +1971,8 @@ mod tests {
                     ..Default::default()
                 };
                 2
-            ],
+            ]
+            .into(),
         ));
         for (fetch, rows, distinct) in [
             (None, Exact(70), Inexact(50)),
@@ -2038,7 +2041,7 @@ mod tests {
         let source: Arc<dyn ExecutionPlan> = Arc::new(MockSourceExec::with_column_stats(
             schema,
             Precision::Exact(1000),
-            col_stats,
+            col_stats.into(),
         ));
 
         // Filter: a > 900 (selectivity ~10%, keeps values 901-1000)
@@ -2442,7 +2445,7 @@ mod tests {
         Arc::new(MockSourceExec::with_column_stats(
             schema,
             Precision::Exact(num_rows),
-            col_stats,
+            col_stats.into(),
         ))
     }
 
@@ -2504,7 +2507,7 @@ mod tests {
                 Arc::new(MockSourceExec::with_column_stats(
                     Arc::clone(&schema),
                     Precision::Exact(num_rows),
-                    col_stats,
+                    col_stats.into(),
                 ))
             };
 
@@ -2690,7 +2693,7 @@ mod tests {
                 Arc::new(MockSourceExec::with_column_stats(
                     Arc::clone(&schema),
                     Precision::Exact(num_rows),
-                    col_stats,
+                    col_stats.into(),
                 ))
             };
 
@@ -3091,7 +3094,7 @@ mod tests {
             let source = MockSourceExec::with_column_stats(
                 make_schema(),
                 Precision::Exact(10),
-                vec![ColumnStatistics::new_unknown(); num_columns],
+                vec![ColumnStatistics::new_unknown(); num_columns].into(),
             );
             let err = compute(&StatisticsRegistry::new(), &source).unwrap_err();
             assert_contains!(
@@ -3111,7 +3114,8 @@ mod tests {
                         column_statistics: vec![
                             ColumnStatistics::new_unknown();
                             num_columns
-                        ],
+                        ]
+                        .into(),
                     },
                 )))
             });

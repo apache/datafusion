@@ -2170,7 +2170,8 @@ mod tests {
                     sum_value: Precision::Absent,
                     distinct_count: Precision::Absent,
                     byte_size: Precision::Absent,
-                }],
+                }]
+                .into(),
             }));
             pf
         }
@@ -2291,7 +2292,7 @@ mod tests {
             pf.statistics = Some(Arc::new(Statistics {
                 num_rows: Precision::Absent,
                 total_byte_size: Precision::Absent,
-                column_statistics: vec![col(Some(min_a)), col(min_b)],
+                column_statistics: vec![col(Some(min_a)), col(min_b)].into(),
             }));
             pf
         }

@@ -428,7 +428,8 @@ mod tests {
                 sum_value: Precision::Absent,
                 distinct_count: Precision::Exact(ndv),
                 byte_size: Precision::Exact(16),
-            }],
+            }]
+            .into(),
         }
     }
 

@@ -338,7 +338,7 @@ impl ExecutionPlan for WindowAggExec {
         }
         Ok(Arc::new(Statistics {
             num_rows: input_stat.num_rows,
-            column_statistics,
+            column_statistics: column_statistics.into(),
             total_byte_size: Precision::Absent,
         }))
     }

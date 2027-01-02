@@ -1483,7 +1483,8 @@ mod tests {
                 min_value: min,
                 max_value: max,
                 ..Default::default()
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
