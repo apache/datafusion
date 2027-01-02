@@ -45,9 +45,9 @@ use datafusion_expr::{
 
 use indexmap::IndexMap;
 use sqlparser::ast::{
-    Distinct, ExcludeSelectItem, Expr as SQLExpr, GroupByExpr, Ident, NamedWindowExpr,
-    ObjectNamePart, OrderBy, Query, SelectItemQualifiedWildcardKind, VisitMut,
-    VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
+    Distinct, Expr as SQLExpr, GroupByExpr, Ident, NamedWindowExpr, OrderBy, Query,
+    SelectItemQualifiedWildcardKind, VisitMut, VisitorMut, WildcardAdditionalOptions,
+    WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
 
@@ -1299,29 +1299,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
         mut options: WildcardAdditionalOptions,
     ) -> Result<WildcardOptions> {
-        let normalize = |ident: &mut Ident| {
-            ident.value = self.ident_normalizer.normalize(ident.clone())
-        };
-        if let Some(exclude) = options.opt_exclude.as_mut() {
-            let names = match exclude {
-                ExcludeSelectItem::Single(name) => std::slice::from_mut(name),
-                ExcludeSelectItem::Multiple(names) => names.as_mut_slice(),
-            };
-            for part in names.iter_mut().flat_map(|name| name.0.iter_mut()) {
-                if let ObjectNamePart::Identifier(ident) = part {
-                    normalize(ident);
-                }
+        self.normalize_idents(&mut options.opt_exclude);
+        self.normalize_idents(&mut options.opt_except);
+        if let Some(replace) = &mut options.opt_replace {
+            for item in &mut replace.items {
+                self.normalize_idents(&mut item.column_name);
             }
-        }
-        if let Some(except) = options.opt_except.as_mut() {
-            normalize(&mut except.first_element);
-            except.additional_elements.iter_mut().for_each(normalize);
-        }
-        if let Some(replace) = options.opt_replace.as_mut() {
-            replace
-                .items
-                .iter_mut()
-                .for_each(|item| normalize(&mut item.column_name));
         }
         let planned_option = WildcardOptions {
             ilike: options.opt_ilike,

@@ -4,6 +4,8 @@
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::vec;
@@ -26,7 +28,9 @@ pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
-use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
+use sqlparser::ast::{
+    DataType as SQLDataType, Ident, ObjectName, TableAlias, VisitMut, VisitorMut,
+};
 
 /// SQL parser options
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +230,17 @@ impl IdentNormalizer {
         } else {
             ident.value
         }
+    }
+}
+
+struct IdentNormalizingVisitor<'a>(&'a IdentNormalizer);
+
+impl VisitorMut for IdentNormalizingVisitor<'_> {
+    type Break = Infallible;
+
+    fn pre_visit_ident(&mut self, ident: &mut Ident) -> ControlFlow<Self::Break> {
+        ident.value = self.0.normalize(ident.clone());
+        ControlFlow::Continue(())
     }
 }
 
@@ -468,6 +483,11 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             ident_normalizer: IdentNormalizer::new(ident_normalize),
             warnings: Mutex::new(vec![]),
         }
+    }
+
+    /// Visiting whole expressions can lowercase scalar variables such as `@MyVar`.
+    pub(crate) fn normalize_idents(&self, node: &mut impl VisitMut) {
+        let _ = node.visit(&mut IdentNormalizingVisitor(&self.ident_normalizer));
     }
 
     pub(crate) fn add_warning(&self, warning: Diagnostic) {
