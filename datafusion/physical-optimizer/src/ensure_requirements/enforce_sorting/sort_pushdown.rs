@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
 
-use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{HashSet, JoinSide, Result, internal_err};
 use datafusion_expr::JoinType;
@@ -24,9 +23,7 @@ use datafusion_physical_expr_common::sort_expr::{
 };
 use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::filter::FilterExec;
-use datafusion_physical_plan::joins::utils::{
-    ColumnIndex, calculate_join_output_ordering,
-};
+use datafusion_physical_plan::joins::utils::calculate_join_output_ordering;
 use datafusion_physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -1244,12 +1241,7 @@ fn handle_hash_join(
         })
         .collect();
 
-    let column_indices = build_join_column_index(plan);
-    let projected_indices: Vec<_> = if let Some(projection) = plan.projection.as_ref() {
-        projection.iter().map(|&i| &column_indices[i]).collect()
-    } else {
-        column_indices.iter().collect()
-    };
+    let projected_indices = plan.output_column_indices();
     let all_from_right_child = all_indices.iter().all(|i| {
         projected_indices
             .get(*i)
@@ -1290,32 +1282,6 @@ fn handle_hash_join(
         ]))
     } else {
         Ok(None)
-    }
-}
-
-// this function is used to build the column index for the hash join
-// push down sort requirements to the right child
-fn build_join_column_index(plan: &HashJoinExec) -> Vec<ColumnIndex> {
-    let map_fields = |schema: SchemaRef, side: JoinSide| {
-        schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, _)| ColumnIndex { index, side })
-            .collect::<Vec<_>>()
-    };
-
-    match plan.join_type() {
-        JoinType::Inner | JoinType::Right => {
-            map_fields(plan.left().schema(), JoinSide::Left)
-                .into_iter()
-                .chain(map_fields(plan.right().schema(), JoinSide::Right))
-                .collect::<Vec<_>>()
-        }
-        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-            map_fields(plan.right().schema(), JoinSide::Right)
-        }
-        _ => unreachable!("unexpected join type: {}", plan.join_type()),
     }
 }
 

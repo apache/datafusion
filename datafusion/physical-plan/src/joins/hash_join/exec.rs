@@ -1404,7 +1404,14 @@ impl HashJoinExec {
 
     /// Map each output column position to its source side and input index,
     /// accounting for any embedded projection.
-    fn output_column_indices(&self) -> Vec<ColumnIndex> {
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn output_column_indices(&self) -> Vec<ColumnIndex> {
         match self.projection.as_ref() {
             Some(projection) => projection
                 .iter()
