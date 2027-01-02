@@ -20,7 +20,9 @@ use crate::utils::{
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err,
     plan_err,
@@ -1069,13 +1071,35 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         plan: LogicalPlan,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        self.plan_selection_internal(selection, plan, planner_context, false)
+    }
+
+    pub(crate) fn plan_pipe_selection(
+        &self,
+        selection: SQLExpr,
+        plan: LogicalPlan,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        self.plan_selection_internal(Some(selection), plan, planner_context, true)
+    }
+
+    fn plan_selection_internal(
+        &self,
+        selection: Option<SQLExpr>,
+        plan: LogicalPlan,
+        planner_context: &mut PlannerContext,
+        allow_window_functions: bool,
+    ) -> Result<LogicalPlan> {
         match selection {
             Some(predicate_expr) => {
                 let fallback_schemas = plan.fallback_normalize_schemas();
 
                 self.warn_on_null_equality_predicate(&predicate_expr);
-                let window_span =
-                    self.window_function_span(&predicate_expr, &HashMap::new());
+                let window_span = if allow_window_functions {
+                    None
+                } else {
+                    self.window_function_span(&predicate_expr, &HashMap::new())
+                };
                 let filter_expr =
                     self.sql_to_expr(predicate_expr, plan.schema(), planner_context)?;
 
@@ -1087,14 +1111,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         "Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"
                     );
                 }
-                // WHERE is evaluated before window functions are computed, so
-                // they may not appear there either
-                reject_window_functions(
-                    &filter_expr,
-                    "WHERE",
-                    QUALIFY_HELP,
-                    window_span,
-                )?;
+                if !allow_window_functions {
+                    // WHERE is evaluated before window functions are computed, so
+                    // they may not appear there either
+                    reject_window_functions(
+                        &filter_expr,
+                        "WHERE",
+                        QUALIFY_HELP,
+                        window_span,
+                    )?;
+                }
 
                 let mut using_columns = HashSet::new();
                 expr_to_columns(&filter_expr, &mut using_columns)?;
@@ -1114,6 +1140,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     &[using_columns],
                 )?;
 
+                if allow_window_functions {
+                    let window_func_exprs =
+                        find_window_exprs(std::slice::from_ref(&filter_expr));
+                    if !window_func_exprs.is_empty() {
+                        return Self::filter_on_window_functions(
+                            plan,
+                            filter_expr,
+                            &window_func_exprs,
+                        );
+                    }
+                }
+
                 Ok(LogicalPlan::Filter(Filter::try_new(
                     filter_expr,
                     Arc::new(plan),
@@ -1121,6 +1159,48 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
             None => Ok(plan),
         }
+    }
+
+    /// Filters `input` on a `predicate` that contains the window functions
+    /// `window_exprs`. They are evaluated over every row of `input`, before
+    /// `predicate` removes any, and the output keeps the schema of `input`.
+    fn filter_on_window_functions(
+        input: LogicalPlan,
+        predicate: Expr,
+        window_exprs: &[Expr],
+    ) -> Result<LogicalPlan> {
+        let input_schema = Arc::clone(input.schema());
+
+        // A column of `input` can already be named like one of the window
+        // functions, for example when an earlier stage projected the same
+        // call, so the results get names that no input column has.
+        let window_columns: Vec<Column> = (0..)
+            .map(|i| format!("__pipe_where_window_{i}"))
+            .filter(|name| !input_schema.has_column_with_unqualified_name(name))
+            .take(window_exprs.len())
+            .map(Column::from_name)
+            .collect();
+
+        let window_plan = LogicalPlanBuilder::window_plan(
+            input,
+            window_exprs
+                .iter()
+                .zip(&window_columns)
+                .map(|(expr, column)| expr.clone().alias(column.name())),
+        )?;
+        let predicate = predicate
+            .transform_down(|expr| {
+                Ok(match window_exprs.iter().position(|w| *w == expr) {
+                    Some(i) => Transformed::yes(Expr::Column(window_columns[i].clone())),
+                    None => Transformed::no(expr),
+                })
+            })
+            .data()?;
+
+        LogicalPlanBuilder::from(window_plan)
+            .filter(predicate)?
+            .project(input_schema.columns().into_iter().map(Expr::Column))?
+            .build()
     }
 
     pub(crate) fn plan_from_tables(
