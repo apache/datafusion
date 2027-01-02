@@ -188,7 +188,26 @@ pub fn compare_rows(
             (true, false, false) | (false, true, true) => Ordering::Greater,
             (true, false, true) | (false, true, false) => Ordering::Less,
             (false, false, _) => {
-                if is_nested_scalar(lhs) {
+                if let (
+                    ScalarValue::Union(Some((left_id, left)), left_fields, left_mode),
+                    ScalarValue::Union(Some((right_id, right)), right_fields, right_mode),
+                ) = (lhs, rhs)
+                    && left_fields == right_fields
+                    && left_mode == right_mode
+                {
+                    // A union scalar holds a type id and a plain value, not an array, so
+                    // compare them directly, in the same order as Arrow. Unions inside
+                    // other nested values are already in an array, so Arrow compares them.
+                    match left_id.cmp(right_id) {
+                        Ordering::Equal => compare_rows(
+                            std::slice::from_ref(left),
+                            std::slice::from_ref(right),
+                            std::slice::from_ref(sort_options),
+                        )?,
+                        ordering if sort_options.descending => ordering.reverse(),
+                        ordering => ordering,
+                    }
+                } else if is_nested_scalar(lhs) {
                     // `try_cmp` has no sort options, so it cannot order the nulls inside
                     // a nested value as an Arrow sort does
                     let (left, right) = (lhs.to_array()?, rhs.to_array()?);
