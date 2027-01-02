@@ -438,6 +438,31 @@ SELECT file_row_index() + 1, column1 FROM parquet_table ORDER BY column1
 # `RESET` restores the global default rather than the harness value, which the
 # harness rejects as leftover configuration.
 
+# Not a parquet-only defect: any listing format strands the leaf the same way,
+# and every other query in this file is parquet. `file_row_index()` is itself
+# parquet-only, so this uses `input_file_name()`, which errored before the fix.
+statement ok
+COPY  (VALUES (10), (20), (30), (40), (50))
+TO 'test_files/scratch/file_row_index/offset_json/data.json'
+STORED AS JSON;
+
+statement ok
+CREATE EXTERNAL TABLE offset_json(column1 int)
+STORED AS JSON
+LOCATION 'test_files/scratch/file_row_index/offset_json/';
+
+query B
+SELECT n FROM (
+    SELECT length(input_file_name()) > 0 AS n FROM offset_json OFFSET 1 LIMIT 3
+) ORDER BY n
+----
+true
+true
+true
+
+statement ok
+DROP TABLE offset_json;
+
 statement ok
 DROP TABLE parquet_table;
 
