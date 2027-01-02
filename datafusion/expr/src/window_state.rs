@@ -552,44 +552,46 @@ impl WindowFrameStateRange {
             last_range.end
         };
         if let Some(delta) = delta {
-            let is_descending: bool = self
-                .sort_options
-                .first()
-                .ok_or_else(|| {
-                    internal_datafusion_err!(
-                        "Sort options unexpectedly absent in a window frame"
-                    )
-                })?
-                .descending;
+            let SortOptions {
+                descending,
+                nulls_first,
+            } = *self.sort_options.first().ok_or_else(|| {
+                internal_datafusion_err!(
+                    "Sort options unexpectedly absent in a window frame"
+                )
+            })?;
 
-            // On overflow the boundary exceeds the type's range and is
-            // effectively unbounded within the partition. Collapse to the
-            // partition edge rather than feeding `search_in_slice` a
-            // wrapped-around target: PRECEDING searches reach `search_start`,
-            // FOLLOWING searches reach `length`.
-            let unbounded_edge = if SEARCH_SIDE { search_start } else { length };
             // Turn the current row values into search targets in place
             for value in &mut end_range {
                 if value.is_null() {
                     continue;
                 }
-                let target = if SEARCH_SIDE == is_descending {
-                    match value.add_checked(delta) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(unbounded_edge),
-                    }
-                } else if value.is_unsigned() && *value < *delta {
-                    // NOTE: This gets a polymorphic zero without having long coercion code for ScalarValue.
-                    //       If we decide to implement a "default" construction mechanism for ScalarValue,
-                    //       change the following statement to use that.
-                    value.sub(&*value)?
+                let target = if SEARCH_SIDE == descending {
+                    value.add_checked(delta)
                 } else {
-                    match value.sub_checked(delta) {
-                        Ok(v) => v,
-                        Err(_) => return Ok(unbounded_edge),
-                    }
+                    value.sub_checked(delta)
                 };
-                *value = target;
+                match target {
+                    Ok(target) => *value = target,
+                    // The target is outside the type's range, so it sorts before
+                    // (PRECEDING) or after (FOLLOWING) every non-null value. Only
+                    // NULLs can be further out.
+                    Err(_) => {
+                        return search_in_slice(
+                            range_columns,
+                            &end_range,
+                            |current, _| {
+                                Ok(if current[0].is_null() {
+                                    nulls_first
+                                } else {
+                                    !SEARCH_SIDE
+                                })
+                            },
+                            search_start,
+                            length,
+                        );
+                    }
+                }
             }
         }
         let compare_fn = |current: &[ScalarValue], target: &[ScalarValue]| {
