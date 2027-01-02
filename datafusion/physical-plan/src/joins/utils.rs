@@ -38,7 +38,7 @@ pub use crate::joins::{JoinOn, JoinOnRef};
 use arrow::array::{
     Array, ArrowPrimitiveType, BooleanBufferBuilder, NativeAdapter, PrimitiveArray,
     RecordBatch, RecordBatchOptions, UInt32Array, UInt32Builder, UInt64Array,
-    builder::UInt64Builder, downcast_array, new_null_array,
+    builder::UInt64Builder, downcast_array, make_array, new_null_array,
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -1706,7 +1706,7 @@ pub(crate) fn build_batch_from_indices(
     // Looked for at the first probe column, so an output without one never scans.
     let mut probe_run = None;
 
-    for column_index in column_indices {
+    for (out_idx, column_index) in column_indices.iter().enumerate() {
         let array = if column_index.side == JoinSide::None {
             // For mark joins, callers can provide a custom mark column. Otherwise,
             // matched rows are `true` and unmatched rows are `false`.
@@ -1733,7 +1733,17 @@ pub(crate) fn build_batch_from_indices(
             } else if let Some(run) = probe_run
                 .get_or_insert_with(|| contiguous_probe_run(probe_batch, probe_indices))
             {
-                array.slice(run.start, run.len())
+                let sliced = array.slice(run.start, run.len());
+                // An inner join may read a non-nullable build key from a nullable
+                // probe column. Unlike take, a slice can retain an all-valid bitmap.
+                if sliced.nulls().is_some()
+                    && !schema.field(out_idx).is_nullable()
+                    && sliced.null_count() == 0
+                {
+                    make_array(sliced.to_data().into_builder().nulls(None).build()?)
+                } else {
+                    sliced
+                }
             } else {
                 take(array.as_ref(), probe_indices, None)?
             }
