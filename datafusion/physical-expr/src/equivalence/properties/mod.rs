@@ -1378,7 +1378,8 @@ impl EquivalenceProperties {
     /// # Returns
     ///
     /// A [`DependencyMap`] representing the dependency map, where each
-    /// \[`DependencyNode`\] contains dependencies for the key [`PhysicalSortExpr`].
+    /// \[`DependencyNode`\] holds the predecessor chains for the key
+    /// [`PhysicalSortExpr`].
     ///
     /// # Example
     ///
@@ -1387,9 +1388,9 @@ impl EquivalenceProperties {
     /// Then, the dependency map will be:
     ///
     /// ```text
-    /// a ASC: Node {Some(a_new ASC), HashSet{}}
-    /// b ASC: Node {Some(b_new ASC), HashSet{a ASC}}
-    /// c ASC: Node {None, HashSet{a ASC}}
+    /// a ASC: Node {Some(a_new ASC), prefixes: [[]]}
+    /// b ASC: Node {Some(b_new ASC), prefixes: [[a ASC]]}
+    /// c ASC: Node {None, prefixes: [[a ASC]]}
     /// ```
     fn construct_dependency_map(
         &self,
@@ -1398,40 +1399,35 @@ impl EquivalenceProperties {
     ) -> DependencyMap {
         let mut map = DependencyMap::default();
         for ordering in oeq_class.into_iter() {
-            // Previous expression is a dependency. Note that there is no
-            // dependency for the leading expression.
-            if !self.insert_to_dependency_map(
-                mapping,
-                ordering[0].clone(),
-                None,
-                &mut map,
-            ) {
-                continue;
-            }
-            for (dependency, sort_expr) in ordering.into_iter().tuple_windows() {
+            // The prefix is every key seen so far in this ordering. The leading
+            // key has an empty prefix.
+            let mut prefix: Vec<PhysicalSortExpr> = Vec::new();
+            for sort_expr in ordering.into_iter() {
                 if !self.insert_to_dependency_map(
                     mapping,
-                    sort_expr,
-                    Some(dependency),
+                    sort_expr.clone(),
+                    prefix.clone(),
                     &mut map,
                 ) {
                     // If we can't project, stop constructing the dependency map
-                    // as remaining dependencies will be invalid post projection.
+                    // as remaining keys cannot extend a projectable prefix.
                     break;
                 }
+                prefix.push(sort_expr);
             }
         }
         map
     }
 
     /// Projects the sort expression according to the projection mapping and
-    /// inserts it into the dependency map with the given dependency. Returns
-    /// a boolean flag indicating whether the given expression is projectable.
+    /// inserts it into the dependency map with the given prefix (the chain that
+    /// precedes it in this ordering). Returns a boolean flag indicating whether
+    /// the given expression is projectable.
     fn insert_to_dependency_map(
         &self,
         mapping: &ProjectionMapping,
         sort_expr: PhysicalSortExpr,
-        dependency: Option<PhysicalSortExpr>,
+        prefix: Vec<PhysicalSortExpr>,
         map: &mut DependencyMap,
     ) -> bool {
         let target_sort_expr = self
@@ -1445,7 +1441,7 @@ impl EquivalenceProperties {
         {
             // Add sort expressions that can be projected or referred to
             // by any of the projection expressions to the dependency map:
-            map.insert(sort_expr, target_sort_expr, dependency);
+            map.insert(sort_expr, target_sort_expr, prefix);
         }
         projectable
     }
