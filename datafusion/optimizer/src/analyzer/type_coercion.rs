@@ -1506,12 +1506,15 @@ fn extract_window_frame_target_type(col_type: &DataType) -> Option<DataType> {
 /// run over an ORDER BY column of `col_type` even though the type has no
 /// arithmetic for finite offsets.
 ///
-/// This fallback admits durations and intervals, including encoded values.
-/// Admission remains conservative: Arrow peer comparison also supports nested
-/// types, but admitting structs and maps requires separate validation.
+/// This fallback admits durations, intervals, structs and maps, including
+/// encoded values. Their peers are found with Arrow's comparator, which orders
+/// nested values the same way sorting does.
 fn supports_free_range_frame(col_type: &DataType) -> bool {
     match col_type {
-        DataType::Duration(_) | DataType::Interval(_) => true,
+        DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::Struct(_)
+        | DataType::Map(_, _) => true,
         DataType::Dictionary(_, value_type) => supports_free_range_frame(value_type),
         DataType::RunEndEncoded(_, value_type) => {
             supports_free_range_frame(value_type.data_type())
