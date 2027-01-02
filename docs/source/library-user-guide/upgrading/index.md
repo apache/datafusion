@@ -110,6 +110,26 @@ using [`BatchCoalescer`] or [`LimitedBatchCoalescer`].
 [`LimitedBatchCoalescer`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html
 [`BatchCoalescer`]: https://docs.rs/arrow/latest/arrow/compute/struct.BatchCoalescer.html
 
+### Locking, `FOR`, `SETTINGS` and `FORMAT` query clauses are now rejected
+
+Queries with a locking clause (`FOR UPDATE`, `FOR SHARE`), a `FOR JSON`,
+`FOR XML` or `FOR BROWSE` clause, a ClickHouse `SETTINGS` clause or a
+`FORMAT` clause used to plan and run with the clause silently dropped: no
+locks were taken, and the result did not have the requested shape or
+settings. These queries now fail at planning time with a not-implemented
+error instead ([#28569]). Remove the clause to keep the previous results;
+note that the previous results never had the clause's effect.
+
+```sql
+-- Before: ran as a plain SELECT, taking no locks
+SELECT * FROM t FOR UPDATE;
+
+-- After: planning error; remove the clause
+SELECT * FROM t;
+```
+
+[#28569]: https://github.com/apache/datafusion/pull/28569
+
 ### Custom `MemoryPool`s should override `MemoryPool::transfer`
 
 `MemoryPool` has a new provided method, `transfer`, that moves bytes between

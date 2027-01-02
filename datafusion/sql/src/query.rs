@@ -14,7 +14,7 @@ use datafusion_expr::{
     CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
 };
 use sqlparser::ast::{
-    Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName, Offset,
+    Expr as SQLExpr, ExprWithAliasAndOrderBy, ForClause, LimitClause, ObjectName, Offset,
     OffsetRows, OrderBy, OrderByExpr, OrderByKind, PipeOperator, Query, SelectInto,
     SetExpr, SetOperator, SetQuantifier, TableAlias, Value,
 };
@@ -37,16 +37,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             order_by,
             limit_clause,
             fetch,
-            locks: _,
-            for_clause: _,
-            settings: _,
-            format_clause: _,
+            locks,
+            for_clause,
+            settings,
+            format_clause,
             pipe_operators,
         } = query;
 
         if fetch.is_some() {
             return not_impl_err!("FETCH clause is not supported yet");
         }
+
+        reject_unsupported_query_clauses(&locks, &for_clause, &settings, &format_clause)?;
 
         let materialized_ctes = match with {
             Some(with) => self.plan_with_clause(with, planner_context)?,
@@ -419,4 +421,34 @@ pub(crate) fn to_order_by_exprs_with_select(
         return to_order_by_exprs(order_by, 0);
     };
     to_order_by_exprs(order_by, select_exprs.len())
+}
+
+/// These clauses change what the query means (row locking, output shape,
+/// per-query settings), so silently dropping them would return results the
+/// user did not ask for. Reject them instead. Recursive CTEs plan their
+/// UNION body without going through `query_to_plan`, so they call this too.
+pub(crate) fn reject_unsupported_query_clauses(
+    locks: &[sqlparser::ast::LockClause],
+    for_clause: &Option<ForClause>,
+    settings: &Option<Vec<sqlparser::ast::Setting>>,
+    format_clause: &Option<sqlparser::ast::FormatClause>,
+) -> Result<()> {
+    if let Some(lock) = locks.first() {
+        return not_impl_err!("Locking clause is not supported yet: {lock}");
+    }
+    if let Some(for_clause) = for_clause {
+        let clause = match for_clause {
+            ForClause::Browse => "FOR BROWSE",
+            ForClause::Json { .. } => "FOR JSON",
+            ForClause::Xml { .. } => "FOR XML",
+        };
+        return not_impl_err!("{clause} clause is not supported yet");
+    }
+    if settings.is_some() {
+        return not_impl_err!("SETTINGS clause is not supported yet");
+    }
+    if format_clause.is_some() {
+        return not_impl_err!("FORMAT clause is not supported yet");
+    }
+    Ok(())
 }
