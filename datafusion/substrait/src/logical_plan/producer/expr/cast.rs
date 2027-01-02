@@ -4,12 +4,55 @@
 
 use crate::logical_plan::producer::{SubstraitProducer, to_substrait_type_from_field};
 use crate::variation_const::DEFAULT_TYPE_VARIATION_REF;
-use datafusion::common::{DFSchemaRef, ScalarValue};
-use datafusion::logical_expr::{Cast, Expr, TryCast};
+use datafusion::arrow::datatypes::DataType;
+
+use datafusion::common::{DFSchemaRef, ScalarValue, not_impl_err};
+use datafusion::logical_expr::{Cast, Expr, ExprSchemable, TryCast};
 use substrait::proto::Expression;
 use substrait::proto::expression::cast::FailureBehavior;
 use substrait::proto::expression::literal::LiteralType;
 use substrait::proto::expression::{Literal, RexType};
+
+/// Reject casts from timezone-naive sources to non-UTC timestamps when
+/// Substrait cannot preserve the timezone semantics. PrecisionTimestampTZ
+/// does not carry the timezone used to interpret timezone-naive values.
+fn validate_cast_timezone(
+    expr: &Expr,
+    target_type: &DataType,
+    schema: &DFSchemaRef,
+) -> datafusion::common::Result<()> {
+    let source_type = expr.get_type(schema.as_ref())?;
+
+    let is_timezone_naive_source = matches!(
+        source_type,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Timestamp(_, None)
+    );
+
+    let has_non_utc_timezone = match target_type {
+        DataType::Timestamp(_, Some(timezone)) => {
+            if timezone.as_ref() == "UTC" {
+                false
+            } else {
+                match timezone.parse::<chrono::FixedOffset>() {
+                    Ok(offset) => offset.local_minus_utc() != 0,
+                    Err(_) => true,
+                }
+            }
+        }
+        _ => false,
+    };
+
+    if is_timezone_naive_source && has_non_utc_timezone {
+        return not_impl_err!(
+            "Substrait cannot safely preserve a cast from a timezone-naive source to a non-UTC timestamp {target_type}"
+        );
+    }
+
+    Ok(())
+}
 
 pub fn from_cast(
     producer: &mut impl SubstraitProducer,
@@ -35,6 +78,7 @@ pub fn from_cast(
             });
         }
     }
+    validate_cast_timezone(expr, field.data_type(), schema)?;
     Ok(Expression {
         rex_type: Some(RexType::Cast(Box::new(
             substrait::proto::expression::Cast {
@@ -52,6 +96,7 @@ pub fn from_try_cast(
     schema: &DFSchemaRef,
 ) -> datafusion::common::Result<Expression> {
     let TryCast { expr, field } = cast;
+    validate_cast_timezone(expr, field.data_type(), schema)?;
     Ok(Expression {
         rex_type: Some(RexType::Cast(Box::new(
             substrait::proto::expression::Cast {
