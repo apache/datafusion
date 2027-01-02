@@ -1,0 +1,27 @@
+{
+  "extensionUrns": [],
+  "extensions": [],
+  "relations": [
+    {
+      "root": {
+        "input": {
+          "read": {
+            "baseSchema": {
+              "names": ["id", "name", "v"],
+              "struct": {
+                "types": [
+                  { "i32": { "nullability": "NULLABILITY_NULLABLE" } },
+                  { "string": { "nullability": "NULLABILITY_NULLABLE" } },
+                  { "i32": { "nullability": "NULLABILITY_NULLABLE" } }
+                ],
+                "nullability": "NULLABILITY_REQUIRED"
+              }
+            },
+            "namedTable": { "names": ["t"] }
+          }
+        },
+        "names": ["id", "name", "v"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "relations": [
+    {
+      "root": {
+        "input": {
+          "read": {
+            "baseSchema": {
+              "names": ["id", "name", "v"],
+              "struct": {
+                "types": [
+                  { "i32": { "nullability": "NULLABILITY_NULLABLE" } },
+                  { "string": { "nullability": "NULLABILITY_NULLABLE" } },
+                  { "i32": { "nullability": "NULLABILITY_NULLABLE" } }
+                ],
+                "nullability": "NULLABILITY_REQUIRED"
+              }
+            },
+            "projection": {
+              "select": {
+                "struct_items": [{ "field": 0 }, { "field": 2 }]
+              }
+            },
+            "namedTable": { "names": ["t"] }
+          }
+        },
+        "names": ["id", "v"]
+      }
+    }
+  ]
+}

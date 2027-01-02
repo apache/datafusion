@@ -4,6 +4,8 @@
 
 mod aggregation_tests;
 mod builtin_expr_semantics_tests;
+#[cfg(feature = "physical")]
+mod consume_physical_plan;
 mod consumer_integration;
 mod emit_kind_tests;
 mod function_test;
