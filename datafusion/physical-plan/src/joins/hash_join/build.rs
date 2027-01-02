@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use super::exec::RegularBuildData;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::shared_bounds::{
-    PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
+    PartitionBounds, PartitionBuildData, PartitionData, SharedBuildAccumulator,
 };
 use crate::joins::utils::{BuildProbeJoinMetrics, OnceFut};
 
@@ -141,28 +141,26 @@ impl HashJoinBuild {
 
         if let Some(accumulator) = &self.build_accumulator {
             let data = &build.data;
-            let pushdown = data.membership.clone();
-            let bounds = data
-                .bounds
-                .clone()
-                .unwrap_or_else(|| PartitionBounds::new(vec![]));
-            // Dictionary keys can point at NULL values without physical NULL keys.
-            let keys_have_null = data
-                .values
-                .iter()
-                .any(|array| array.logical_null_count() > 0);
+            let partition_data = PartitionData {
+                pushdown: data.membership.clone(),
+                bounds: data
+                    .bounds
+                    .clone()
+                    .unwrap_or_else(|| PartitionBounds::new(vec![])),
+                // Dictionary keys can point at NULL values without physical NULL keys.
+                keys_have_null: data
+                    .values
+                    .iter()
+                    .any(|array| array.logical_null_count() > 0),
+            };
             let report = match self.mode {
                 PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                     partition_id: self.partition,
-                    pushdown,
-                    bounds,
-                    keys_have_null,
+                    data: partition_data,
                 },
-                PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
-                    pushdown,
-                    bounds,
-                    keys_have_null,
-                },
+                PartitionMode::CollectLeft => {
+                    PartitionBuildData::CollectLeft(partition_data)
+                }
                 PartitionMode::Auto => {
                     return internal_err!(
                         "PartitionMode::Auto must be resolved before execution"
