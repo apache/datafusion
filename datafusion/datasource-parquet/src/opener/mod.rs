@@ -1206,6 +1206,35 @@ impl MetadataLoadedParquetOpen {
                 simplifier.simplify(rewritten)
             }
         })?;
+        prepared.sort_order_for_reorder = prepared
+            .sort_order_for_reorder
+            .map(|order| {
+                let adapted = order
+                    .into_iter()
+                    .map(|mut sort_expr| {
+                        // Partition columns live outside `logical_for_rewrite`;
+                        // leave them unadapted so `reorder_by_statistics` skips
+                        // or stops cleanly instead of failing schema lookup.
+                        let all_in_logical =
+                            collect_columns(&sort_expr.expr).iter().all(|c| {
+                                logical_for_rewrite.field_with_name(c.name()).is_ok()
+                            });
+                        if all_in_logical {
+                            let rewritten =
+                                rewriter.rewrite(Arc::clone(&sort_expr.expr))?;
+                            sort_expr.expr = if Arc::ptr_eq(&rewritten, &sort_expr.expr) {
+                                rewritten
+                            } else {
+                                simplifier.simplify(rewritten)?
+                            };
+                        }
+                        Ok(sort_expr)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok::<_, datafusion_common::DataFusionError>(LexOrdering::new(adapted))
+            })
+            .transpose()?
+            .flatten();
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
         // The physical schema is only known here, so this is the first point
@@ -6666,5 +6695,282 @@ mod test {
             batches[0].schema().field(0).data_type(),
             &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary))
         );
+    }
+
+    #[derive(Debug)]
+    struct RenameColumnAdapterFactory {
+        from: &'static str,
+        to: &'static str,
+    }
+
+    #[derive(Debug)]
+    struct RenameColumnAdapter {
+        from: &'static str,
+        to: &'static str,
+        physical_file_schema: SchemaRef,
+    }
+
+    impl PhysicalExprAdapterFactory for RenameColumnAdapterFactory {
+        fn create(
+            &self,
+            _logical_file_schema: SchemaRef,
+            physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            Ok(Arc::new(RenameColumnAdapter {
+                from: self.from,
+                to: self.to,
+                physical_file_schema,
+            }))
+        }
+    }
+
+    impl PhysicalExprAdapter for RenameColumnAdapter {
+        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+            expr.transform(|e| {
+                if let Some(col) = e.downcast_ref::<Column>()
+                    && col.name() == self.from
+                {
+                    let phys_idx = self.physical_file_schema.index_of(self.to)?;
+                    return Ok(Transformed::yes(
+                        Arc::new(Column::new(self.to, phys_idx)) as Arc<dyn PhysicalExpr>,
+                    ));
+                }
+                Ok(Transformed::no(e))
+            })
+            .data()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sort_order_for_reorder_skips_non_monotonic_cast() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let physical_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batches = [100, 20, 3]
+            .into_iter()
+            .map(|v| {
+                RecordBatch::try_new(
+                    Arc::clone(&physical_schema),
+                    vec![Arc::new(arrow::array::Int32Array::from(vec![v]))],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let data_size = write_parquet_batches(
+            Arc::clone(&store),
+            "rgs_cast.parquet",
+            batches,
+            Some(props),
+        )
+        .await;
+
+        let logical_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, false)]));
+        let mut morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&logical_schema))
+            .build();
+        morselizer.sort_order_for_reorder = LexOrdering::new(vec![
+            datafusion_physical_expr_common::sort_expr::PhysicalSortExpr::new(
+                Arc::new(Column::new("a", 0)),
+                arrow::compute::SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ]);
+
+        let out = collect_batches(
+            &morselizer,
+            PartitionedFile::new("rgs_cast.parquet".to_string(), data_size as u64),
+        )
+        .await;
+        let values: Vec<String> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.unwrap().to_string())
+            })
+            .collect();
+        // Optimal Utf8 ASC order ("100" < "20" < "3") must not be inverted
+        // by reordering using physical Int32 min statistics.
+        assert_eq!(values, vec!["100", "20", "3"]);
+    }
+
+    #[tokio::test]
+    async fn test_sort_order_for_reorder_applies_custom_rename_adapter() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let physical_schema = Arc::new(Schema::new(vec![Field::new(
+            "phys_a",
+            DataType::Int32,
+            false,
+        )]));
+        let batches = [20, 10]
+            .into_iter()
+            .map(|v| {
+                RecordBatch::try_new(
+                    Arc::clone(&physical_schema),
+                    vec![Arc::new(arrow::array::Int32Array::from(vec![v]))],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let data_size = write_parquet_batches(
+            Arc::clone(&store),
+            "rgs_rename.parquet",
+            batches,
+            Some(props),
+        )
+        .await;
+
+        let logical_schema = Arc::new(Schema::new(vec![Field::new(
+            "logical_a",
+            DataType::Int32,
+            false,
+        )]));
+        let mut morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&logical_schema))
+            .with_expr_adapter_factory(Arc::new(RenameColumnAdapterFactory {
+                from: "logical_a",
+                to: "phys_a",
+            }))
+            .build();
+        morselizer.sort_order_for_reorder = LexOrdering::new(vec![
+            datafusion_physical_expr_common::sort_expr::PhysicalSortExpr::new(
+                Arc::new(Column::new("logical_a", 0)),
+                arrow::compute::SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ]);
+
+        let out = collect_batches(
+            &morselizer,
+            PartitionedFile::new("rgs_rename.parquet".to_string(), data_size as u64),
+        )
+        .await;
+        let values: Vec<i32> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(values, vec![10, 20]);
+    }
+
+    #[tokio::test]
+    async fn test_sort_order_for_reorder_unaffected_matching_and_partition_column() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let physical_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batches = [20, 10]
+            .into_iter()
+            .map(|v| {
+                RecordBatch::try_new(
+                    Arc::clone(&physical_schema),
+                    vec![Arc::new(arrow::array::Int32Array::from(vec![v]))],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let data_size = write_parquet_batches(
+            Arc::clone(&store),
+            "rgs_match.parquet",
+            batches,
+            Some(props),
+        )
+        .await;
+
+        // Matching schema still reorders row groups by physical statistics.
+        let mut morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&physical_schema))
+            .build();
+        morselizer.sort_order_for_reorder = LexOrdering::new(vec![
+            datafusion_physical_expr_common::sort_expr::PhysicalSortExpr::new(
+                Arc::new(Column::new("a", 0)),
+                arrow::compute::SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ]);
+
+        let out = collect_batches(
+            &morselizer,
+            PartitionedFile::new("rgs_match.parquet".to_string(), data_size as u64),
+        )
+        .await;
+        let values: Vec<i32> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(values, vec![10, 20]);
+
+        // Partition column (not in logical_file_schema) gracefully skips reorder without error.
+        let table_schema = TableSchemaBuilder::new(Arc::clone(&physical_schema))
+            .with_table_partition_cols(vec![Field::new("part", DataType::Int32, false)])
+            .build();
+        let mut part_morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_table_schema(table_schema)
+            .with_projection_indices(&[0])
+            .build();
+        part_morselizer.sort_order_for_reorder = LexOrdering::new(vec![
+            datafusion_physical_expr_common::sort_expr::PhysicalSortExpr::new(
+                Arc::new(Column::new("part", 1)),
+                arrow::compute::SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ]);
+        let mut part_file =
+            PartitionedFile::new("rgs_match.parquet".to_string(), data_size as u64);
+        part_file.partition_values = vec![ScalarValue::Int32(Some(1))];
+
+        let part_out = collect_batches(&part_morselizer, part_file).await;
+        let part_values: Vec<i32> = part_out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(part_values, vec![20, 10]);
     }
 }
