@@ -5000,6 +5000,22 @@ select to_char(timestamps, timestamp_format) from formats;
 01:01:2024 06-00-00
 01:01:2025 23-59-58
 
+# Repeated and changing formats, including time specifiers on dates
+query T
+select to_char(d, f) from (values
+    ('2020-09-01'::date, '%Y-%m-%d %H:%M'),
+    ('2020-09-02'::date, '%Y-%m-%d %H:%M'),
+    ('2020-09-03'::date, '%Y-%m-%d'),
+    ('2020-09-04'::date, '%Y-%m-%d'),
+    ('2020-09-05'::date, '%Y-%m-%d %H:%M')
+) as t(d, f);
+----
+2020-09-01 00:00
+2020-09-02 00:00
+2020-09-03
+2020-09-04
+2020-09-05 00:00
+
 query T
 select to_char('2000-02-03'::date, '%Y:%d:%m');
 ----
