@@ -3,4 +3,5 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 pub mod logical_extension_codec;
+pub mod physical_expr;
 pub mod physical_extension_codec;
