@@ -43,6 +43,7 @@ use crate::existence_join_to_aggregate::ExistenceJoinToAggregate;
 use crate::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use crate::extract_leaf_expressions::{ExtractLeafExpressions, PushDownLeafProjections};
 use crate::filter_null_join_keys::FilterNullJoinKeys;
+use crate::materialize_volatile_keys::MaterializeVolatileKeys;
 use crate::optimize_projections::OptimizeProjections;
 use crate::optimize_unions::OptimizeUnions;
 use crate::plan_signature::LogicalPlanSignature;
@@ -272,6 +273,7 @@ impl OptimizerConfig for OptimizerContext {
 /// | `common_sub_expression_eliminate`         | [`CommonSubexprEliminate`]       | Computes repeated subexpressions once.                                                                                           |
 /// | `extract_leaf_expressions`                | [`ExtractLeafExpressions`]       | Moves cheap leaf expressions closer to the sources.                                                                              |
 /// | `push_down_leaf_projections`              | [`PushDownLeafProjections`]      | Pushes the projections created by leaf extraction toward the sources.                                                            |
+/// | `materialize_volatile_keys`               | [`MaterializeVolatileKeys`]      | Evaluates volatile sort and window keys once per row in a projection below the operator.                                         |
 /// | `optimize_projections`                    | [`OptimizeProjections`]          | Prunes unused columns and redundant projections.                                                                                 |
 /// | `replace_filter_top1`                     | [`ReplaceFilterTop1`]            | Rewrites `Filter(row_number() = 1)` over a partitioned window into a `first_value` aggregate.                                    |
 #[derive(Clone, Debug)]
@@ -341,6 +343,7 @@ impl Optimizer {
             Arc::new(CommonSubexprEliminate::new()),
             Arc::new(ExtractLeafExpressions::new()),
             Arc::new(PushDownLeafProjections::new()),
+            Arc::new(MaterializeVolatileKeys::new()),
             Arc::new(OptimizeProjections::new()),
             Arc::new(ReplaceFilterTop1::new()),
         ];
