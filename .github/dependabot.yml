@@ -64,6 +64,12 @@ updates:
         update-types:
           - "minor"
           - "patch"
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+    labels: [auto-dependencies]
   - package-ecosystem: "github-actions"
     # "/" covers workflows in .github/workflows; the glob covers composite
     # actions such as .github/actions/setup-builder
