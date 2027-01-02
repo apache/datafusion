@@ -6,6 +6,7 @@
 
 use crate::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
 use async_trait::async_trait;
+use datafusion_session::Session;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -170,6 +171,10 @@ impl SchemaProvider for DynamicFileSchemaProvider {
 
     fn table_exist(&self, name: &str) -> datafusion_common::Result<bool> {
         self.inner.table_exist(name)
+    }
+
+    async fn refresh(&self, state: &dyn Session) -> datafusion_common::Result<()> {
+        self.inner.refresh(state).await
     }
 }
 
