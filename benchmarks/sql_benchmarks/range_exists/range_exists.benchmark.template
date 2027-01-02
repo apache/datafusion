@@ -1,0 +1,63 @@
+# Shared template for the range_exists suite. Each qNN.benchmark sets its
+# `subgroup`, includes this template with these parameters, and gives its query
+# after `run`:
+#   NAME     criterion display name and result file  (e.g. q01_semi_sel)
+#   DATASET  layout of `l`, a load script stem        (clustered, scrambled)
+# Optional, read by the load scripts and settings as ${...:-default}:
+#   RE_L_ROWS   rows in `l`, a multiple of 100      (default 10000000)
+#   RE_R_ROWS   rows in `r`                         (default 1000)
+#   RE_RG_SIZE  Parquet row-group size of `l`       (default 1000000)
+#   RE_PWMJ     enable_piecewise_merge_join          (default false)
+#
+# There is deliberately no `expect_plan`. The suite exists to compare plans for
+# the same queries: the nested-loop join, the piecewise merge join (RE_PWMJ),
+# and a filter over `l` once the subquery is rewritten to its min or max. So
+# the plan is the variable, and the checked-in results are what pin
+# correctness. The checked-in results hold for the default sizes only.
+
+load sql_benchmarks/range_exists/load/${DATASET}.sql
+
+load sql_benchmarks/range_exists/load/r.sql
+
+init sql_benchmarks/range_exists/init/settings.sql
+
+name ${NAME}
+group range_exists
+
+# Both tables have the requested sizes, and `l` holds NULL keys, which
+# NOT EXISTS must keep and EXISTS must drop.
+assert I
+SELECT count(*) = ${RE_L_ROWS:-10000000} AND count(*) > count(a) FROM l;
+----
+true
+
+assert I
+SELECT count(*) = ${RE_R_ROWS:-1000} AND count(*) > count(b_sel) FROM r;
+----
+true
+
+# Each regime column has the extreme its queries are named after. A load that
+# changes them makes every result file below disagree, but this says why.
+assert I
+SELECT max(b_sel) < ${RE_L_ROWS:-10000000} / 100
+   AND max(b_half) < ${RE_L_ROWS:-10000000} / 2
+   AND max(b_half) > ${RE_L_ROWS:-10000000} / 4
+   AND min(b_all) >= ${RE_L_ROWS:-10000000}
+   AND max(b_none) < 0
+   AND min(b_top) >= ${RE_L_ROWS:-10000000} - ${RE_L_ROWS:-10000000} / 100
+   AND min(b_one) = 5 AND max(b_one) = 5
+   AND min(b_rise) >= ${RE_L_ROWS:-10000000}
+FROM r;
+----
+true
+
+# Guard against a silent config no-op: the RE_PWMJ arm must actually plan with
+# the flag it names.
+assert I
+SELECT value = '${RE_PWMJ:-false}' FROM information_schema.df_settings WHERE name = 'datafusion.optimizer.enable_piecewise_merge_join';
+----
+true
+
+result sql_benchmarks/range_exists/results/${NAME}.csv
+
+cleanup sql_benchmarks/range_exists/init/cleanup.sql

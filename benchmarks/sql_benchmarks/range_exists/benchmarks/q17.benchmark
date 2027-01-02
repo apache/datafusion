@@ -1,0 +1,12 @@
+subgroup shapes
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q17_left_semi_join_r_only
+DATASET=clustered
+
+run
+-- An explicit LEFT SEMI JOIN with a predicate on r alone in the ON clause. Only the rows
+-- of r that pass it may be the match: here that caps the usable b_half at a quarter of
+-- the key range, so about a quarter of l matches, not the half that q04 returns.
+SELECT count(*) AS n, coalesce(sum(l.v), 0) AS v_sum
+FROM l LEFT SEMI JOIN r ON l.a < r.b_half AND r.b_half < ${RE_L_ROWS:-10000000} / 4;
