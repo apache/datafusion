@@ -4653,6 +4653,12 @@ mod tests {
             // fits only the memory reserved when the stream is created
             let runtime = RuntimeEnvBuilder::new()
                 .with_memory_limit(initial_reservation(&partial_aggregate)?, 1.0)
+                .with_disk_manager_builder(
+                    datafusion_execution::disk_manager::DiskManagerBuilder::default()
+                        .with_mode(
+                            datafusion_execution::disk_manager::DiskManagerMode::Disabled,
+                        ),
+                )
                 .build_arc()?;
             let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
             let stream = partial_aggregate.execute_typed(0, &task_ctx)?;

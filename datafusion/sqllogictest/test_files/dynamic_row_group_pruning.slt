@@ -35,7 +35,10 @@ CREATE TABLE source_data AS VALUES
   (12), (13), (14);
 
 statement ok
-COPY (SELECT column1 as v FROM source_data)
+COPY (
+  SELECT column1 AS v, CASE WHEN column1 >= 4 THEN column1 END AS tenant
+  FROM source_data
+)
 TO 'test_files/scratch/dynamic_row_group_pruning/data.parquet'
 STORED AS PARQUET
 OPTIONS (
@@ -86,6 +89,28 @@ explain analyze select v from t order by v desc limit 3;
 Plan with Metrics
 01)SortExec: TopK(fetch=3), expr=[v@0 DESC], preserve_partitioning=[false], filter=[v@0 IS NULL OR v@0 > 12], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
 02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_row_group_pruning/data.parquet]]}, projection=[v], file_type=parquet, predicate=DynamicFilter [ v@0 IS NULL OR v@0 > 12 ], sort_order_for_reorder=[v@0 DESC], reverse_row_groups=true, dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@0 > 0 OR v_null_count@0 != row_count@2 AND v_max@1 > 12, required_guarantees=[], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=5 total → 5 matched, page_index_pages_pruned=0 total → 0 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=4, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+# Read in file order so RG 0 sets the threshold to (NULL, 1).
+# RG 1 has a better row with a NULL tenant (v = 3). The last three
+# groups have no NULL tenants and can be skipped despite their larger v.
+statement ok
+SET datafusion.optimizer.enable_sort_pushdown = false;
+
+query II
+SELECT v, tenant FROM t ORDER BY tenant DESC NULLS FIRST, v DESC LIMIT 2;
+----
+3 NULL
+2 NULL
+
+query TT
+EXPLAIN ANALYZE SELECT v, tenant FROM t ORDER BY tenant DESC NULLS FIRST, v DESC LIMIT 2;
+----
+Plan with Metrics
+01)SortExec: TopK(fetch=2), <slt:ignore>
+02)--DataSourceExec: <slt:ignore>row_groups_pruned_dynamic_filter=3,<slt:ignore>
+
+statement ok
+RESET datafusion.optimizer.enable_sort_pushdown;
 
 # `EXPLAIN ANALYZE` with a *static* predicate must surface the
 # `row_filter_skipped_fully_matched` metric with a non-zero value — this
@@ -402,6 +427,71 @@ set datafusion.execution.target_partitions = 4;
 
 statement ok
 RESET datafusion.explain.analyze_level;
+
+# Partitioned hash join with filter pushdown off. The probe scan uses the dynamic
+# filter only for statistics pruning, so no row is tested against it. The merged
+# key-range bitmap of all build partitions prunes row groups 1 and 2, which the
+# [5, 390] bounds alone cannot prune.
+statement ok
+set datafusion.execution.parquet.pushdown_filters = false;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values = 0;
+
+statement ok
+COPY (SELECT CAST(i AS BIGINT) AS k FROM generate_series(0, 399) AS t(i))
+TO 'test_files/scratch/dynamic_row_group_pruning/pdoff_probe.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '100');
+
+statement ok
+CREATE EXTERNAL TABLE pdoff_probe STORED AS PARQUET
+LOCATION 'test_files/scratch/dynamic_row_group_pruning/pdoff_probe.parquet';
+
+# One input partition per `UNION ALL` branch makes the planner repartition both
+# sides. `array_map_created_count=2` shows that two join partitions have build rows:
+# with only one, the filter is that partition's own, as in a collect-left join.
+statement ok
+CREATE TABLE pdoff_build AS
+SELECT CAST(5 AS BIGINT) AS k UNION ALL SELECT CAST(17 AS BIGINT) UNION ALL SELECT CAST(390 AS BIGINT);
+
+query TT
+explain analyze select pdoff_probe.k from pdoff_build join pdoff_probe on pdoff_build.k = pdoff_probe.k;
+----
+Plan with Metrics
+01)HashJoinExec: mode=Partitioned, <slt:ignore>array_map_created_count=2,<slt:ignore>
+02)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=3, <slt:ignore>
+03)----DataSourceExec: partitions=3, <slt:ignore>
+04)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1, <slt:ignore>
+05)----DataSourceExec: <slt:ignore>predicate=DynamicFilter [ k@0 >= 5 AND k@0 <= 390 AND hash_lookup ], <slt:ignore>KEY_RANGE_BITMAP(k_min@3, k_max@0, 3/512 buckets), <slt:ignore>row_groups_pruned_statistics=4 total → 2 matched, <slt:ignore>pushdown_rows_matched=0, pushdown_rows_pruned=0, <slt:ignore>
+
+query I rowsort
+select pdoff_probe.k from pdoff_build join pdoff_probe on pdoff_build.k = pdoff_probe.k;
+----
+17
+390
+5
+
+statement ok
+RESET datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values;
+
+statement ok
+drop table pdoff_build;
+
+statement ok
+drop table pdoff_probe;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;
 
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;

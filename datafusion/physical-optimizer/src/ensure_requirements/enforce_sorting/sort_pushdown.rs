@@ -5,9 +5,8 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::utils::{add_sort_above_with_distribution, is_sort, is_union, is_window};
+use crate::utils::{add_sort_above_with_distribution, is_union, is_window};
 
-use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{HashSet, JoinSide, Result, internal_err};
 use datafusion_expr::JoinType;
@@ -15,7 +14,8 @@ use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionMapping;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
-    Distribution, EquivalenceProperties, add_offset_to_physical_sort_exprs,
+    AcrossPartitions, Distribution, EquivalenceProperties, PhysicalExpr,
+    add_offset_to_physical_sort_exprs,
 };
 use datafusion_physical_expr_common::sort_expr::{
     LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
@@ -23,9 +23,7 @@ use datafusion_physical_expr_common::sort_expr::{
 };
 use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::filter::FilterExec;
-use datafusion_physical_plan::joins::utils::{
-    ColumnIndex, calculate_join_output_ordering,
-};
+use datafusion_physical_plan::joins::utils::calculate_join_output_ordering;
 use datafusion_physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -213,6 +211,43 @@ fn stronger_distribution(a: &Distribution, b: &Distribution) -> Distribution {
     }
 }
 
+/// Returns `sort_keys` as written, without the redundant ones. A key is
+/// redundant if it is constant, or if it is equal to another key.
+///
+/// Do not use `output_ordering()` here. It can replace a key with a different
+/// expression that is equal to it only because of the current input. The parent
+/// still requires the key as written. If a later rule rewrites the input and
+/// loses the equality, the plan fails the sanity check.
+fn minimal_sort_keys(
+    eq_properties: &EquivalenceProperties,
+    sort_keys: &LexOrdering,
+) -> LexOrdering {
+    let mut keys: Vec<PhysicalSortExpr> = vec![];
+    let mut normalized: Vec<Arc<dyn PhysicalExpr>> = vec![];
+    for key in sort_keys {
+        let normal = eq_properties
+            .eq_group()
+            .normalize_expr(Arc::clone(&key.expr));
+        if let Some(AcrossPartitions::Uniform(_)) =
+            eq_properties.is_expr_constant(&normal)
+        {
+            continue;
+        }
+        match normalized.iter().position(|seen| seen.eq(&normal)) {
+            // Both keys are in the query, so prefer the one that is free to evaluate.
+            Some(idx) if key.expr.is::<Column>() && !keys[idx].expr.is::<Column>() => {
+                keys[idx].expr = Arc::clone(&key.expr);
+            }
+            Some(_) => {}
+            None => {
+                keys.push(key.clone());
+                normalized.push(normal);
+            }
+        }
+    }
+    LexOrdering::new(keys).unwrap_or_else(|| sort_keys.clone())
+}
+
 fn pushdown_sorts_helper(
     mut sort_push_down: SortPushDown,
 ) -> Result<Transformed<SortPushDown>> {
@@ -224,10 +259,9 @@ fn pushdown_sorts_helper(
     else {
         // If there are no ordering requirements from the parent, nothing to do
         // unless we have a sort.
-        if is_sort(&plan) {
-            let Some(sort_ordering) = plan.output_ordering().cloned() else {
-                return internal_err!("SortExec should have output ordering");
-            };
+        if let Some(sort) = plan.downcast_ref::<SortExec>() {
+            let sort_ordering =
+                minimal_sort_keys(plan.equivalence_properties(), sort.expr());
             // The sort is unnecessary, just propagate the stricter fetch and
             // ordering requirements.
             let fetch = min_fetch(plan.fetch(), parent_fetch);
@@ -261,10 +295,8 @@ fn pushdown_sorts_helper(
     let satisfy_parent =
         eqp.ordering_satisfy_requirement(parent_requirement.first().clone())?;
 
-    if is_sort(&plan) {
-        let Some(sort_ordering) = plan.output_ordering().cloned() else {
-            return internal_err!("SortExec should have output ordering");
-        };
+    if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        let sort_ordering = minimal_sort_keys(plan.equivalence_properties(), sort.expr());
 
         let sort_fetch = plan.fetch();
         let parent_is_stricter = eqp.requirements_compatible(
@@ -1209,12 +1241,7 @@ fn handle_hash_join(
         })
         .collect();
 
-    let column_indices = build_join_column_index(plan);
-    let projected_indices: Vec<_> = if let Some(projection) = plan.projection.as_ref() {
-        projection.iter().map(|&i| &column_indices[i]).collect()
-    } else {
-        column_indices.iter().collect()
-    };
+    let projected_indices = plan.output_column_indices();
     let all_from_right_child = all_indices.iter().all(|i| {
         projected_indices
             .get(*i)
@@ -1255,32 +1282,6 @@ fn handle_hash_join(
         ]))
     } else {
         Ok(None)
-    }
-}
-
-// this function is used to build the column index for the hash join
-// push down sort requirements to the right child
-fn build_join_column_index(plan: &HashJoinExec) -> Vec<ColumnIndex> {
-    let map_fields = |schema: SchemaRef, side: JoinSide| {
-        schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, _)| ColumnIndex { index, side })
-            .collect::<Vec<_>>()
-    };
-
-    match plan.join_type() {
-        JoinType::Inner | JoinType::Right => {
-            map_fields(plan.left().schema(), JoinSide::Left)
-                .into_iter()
-                .chain(map_fields(plan.right().schema(), JoinSide::Right))
-                .collect::<Vec<_>>()
-        }
-        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-            map_fields(plan.right().schema(), JoinSide::Right)
-        }
-        _ => unreachable!("unexpected join type: {}", plan.join_type()),
     }
 }
 
@@ -1368,14 +1369,15 @@ fn handle_projection_pushdown(
 mod tests {
     use super::*;
 
-    use arrow::compute::SortOptions;
+    use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+    use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_expr::Operator;
     use datafusion_expr::physical_planning_context::{
         ScalarSubqueryResults, SubqueryIndex,
     };
-    use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{BinaryExpr, col, lit};
+    use datafusion_physical_expr::{ConstExpr, PhysicalExpr};
     use datafusion_physical_plan::empty::EmptyExec;
     use datafusion_physical_plan::limit::GlobalLimitExec;
     use datafusion_physical_plan::scalar_subquery::{
@@ -1673,5 +1675,157 @@ mod tests {
         required.add_alternative(lex([req("computed", &out, ASC)]));
 
         assert!(remap_requirement_through_projection(&projection, &required).is_none());
+    }
+
+    /// Returns the row numbers of `batch` in the order given by `keys`. Ties keep
+    /// the input order.
+    fn sorted_rows(batch: &RecordBatch, keys: &LexOrdering) -> Vec<u32> {
+        let num_rows = batch.num_rows();
+        let mut columns: Vec<_> = keys
+            .iter()
+            .map(|key| key.evaluate_to_sort_column(batch).unwrap())
+            .collect();
+        columns.push(SortColumn {
+            values: Arc::new(Int32Array::from_iter_values(0..num_rows as i32)),
+            options: None,
+        });
+        lexsort_to_indices(&columns, None)
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    /// Checks `minimal_sort_keys` for every list of up to three keys, under every
+    /// combination of these facts:
+    /// - `a = b + c`, added in either direction, because the direction decides
+    ///   which expression the equivalence class normalizes to
+    /// - `k` is constant
+    /// - `h` is constant within each partition, but differs between partitions
+    ///
+    /// Short lists come first, so a failure shows a smallest failing list.
+    #[test]
+    fn minimal_sort_keys_exhaustive() {
+        const MAX_KEYS: usize = 3;
+
+        let schema = Arc::new(Schema::new(
+            ["a", "b", "c", "k", "h"]
+                .map(|name| Field::new(name, DataType::Int32, false))
+                .to_vec(),
+        ));
+        let column = |name: &str| col(name, &schema).unwrap();
+        let plus = |left, right| {
+            Arc::new(BinaryExpr::new(left, Operator::Plus, right))
+                as Arc<dyn PhysicalExpr>
+        };
+        let b_plus_c = plus(column("b"), column("c"));
+        let candidates: Vec<_> = [
+            column("a"),
+            column("b"),
+            column("k"),
+            column("h"),
+            Arc::clone(&b_plus_c),
+            plus(column("a"), lit(1)),
+            plus(Arc::clone(&b_plus_c), lit(1)),
+        ]
+        .into_iter()
+        .flat_map(|expr| {
+            [ASC, DESC].map(|options| PhysicalSortExpr::new(Arc::clone(&expr), options))
+        })
+        .collect();
+
+        let mut scenarios = vec![];
+        for equality in [
+            None,
+            Some((column("a"), Arc::clone(&b_plus_c))),
+            Some((Arc::clone(&b_plus_c), column("a"))),
+        ] {
+            for (k_constant, h_constant) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut eq_properties = EquivalenceProperties::new(Arc::clone(&schema));
+                if let Some((left, right)) = equality.clone() {
+                    eq_properties.add_equal_conditions(left, right).unwrap();
+                }
+                let mut constants = vec![];
+                if k_constant {
+                    constants.push(ConstExpr::new(
+                        column("k"),
+                        AcrossPartitions::Uniform(None),
+                    ));
+                }
+                if h_constant {
+                    constants.push(ConstExpr::new(
+                        column("h"),
+                        AcrossPartitions::Heterogeneous,
+                    ));
+                }
+                eq_properties.add_constants(constants).unwrap();
+
+                // The rows of all partitions together. Each bit of the row number
+                // sets one independent column, so every combination is present.
+                let values = |value: &dyn Fn(i32) -> i32| {
+                    Arc::new(Int32Array::from_iter_values((0..32).map(value))) as ArrayRef
+                };
+                let bit = |row: i32, idx: i32| (row >> idx) & 1;
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        values(&|row| match equality {
+                            Some(_) => bit(row, 0) + bit(row, 1),
+                            None => bit(row, 2),
+                        }),
+                        values(&|row| bit(row, 0)),
+                        values(&|row| bit(row, 1)),
+                        values(&|row| if k_constant { 7 } else { bit(row, 3) }),
+                        values(&|row| bit(row, 4)),
+                    ],
+                )
+                .unwrap();
+                scenarios.push((eq_properties, batch));
+            }
+        }
+
+        let mut key_lists = vec![vec![]];
+        for _ in 0..MAX_KEYS {
+            key_lists = key_lists
+                .iter()
+                .flat_map(|list: &Vec<PhysicalSortExpr>| {
+                    candidates
+                        .iter()
+                        .filter(|key| !list.iter().any(|k| k.expr.eq(&key.expr)))
+                        .map(|key| [list.as_slice(), std::slice::from_ref(key)].concat())
+                })
+                .collect();
+            for (eq_properties, batch) in &scenarios {
+                for list in &key_lists {
+                    let keys = LexOrdering::new(list.clone()).unwrap();
+                    let minimal = minimal_sort_keys(eq_properties, &keys);
+                    let context =
+                        format!("keys: [{keys}], minimal: [{minimal}], {eq_properties}");
+
+                    assert_eq!(
+                        sorted_rows(batch, &minimal),
+                        sorted_rows(batch, &keys),
+                        "the row order changed: {context}"
+                    );
+                    assert!(
+                        minimal
+                            .iter()
+                            .all(|m| keys.iter().any(|key| key.expr.eq(&m.expr))),
+                        "a key was rewritten: {context}"
+                    );
+                    // If all keys are constant, the result keeps them, because a
+                    // `LexOrdering` cannot be empty.
+                    let expected_len = eq_properties
+                        .normalize_sort_exprs(keys.clone())
+                        .map_or(keys.len(), |normalized| normalized.len());
+                    assert_eq!(
+                        minimal.len(),
+                        expected_len,
+                        "wrong number of keys: {context}"
+                    );
+                }
+            }
+        }
     }
 }

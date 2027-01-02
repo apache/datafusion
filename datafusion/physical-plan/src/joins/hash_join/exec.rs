@@ -1404,7 +1404,14 @@ impl HashJoinExec {
 
     /// Map each output column position to its source side and input index,
     /// accounting for any embedded projection.
-    fn output_column_indices(&self) -> Vec<ColumnIndex> {
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn output_column_indices(&self) -> Vec<ColumnIndex> {
         match self.projection.as_ref() {
             Some(projection) => projection
                 .iter()
@@ -4104,6 +4111,132 @@ mod tests {
         assert!(without_bitmap < 100_000);
         assert!(with_bitmap > 100_000);
         assert_eq!(build_mem_used(100_000, true).await?, without_bitmap);
+        Ok(())
+    }
+
+    /// The published filter keeps every probe row that can match, for each
+    /// build-side index: a missing key drops rows from the result. The build
+    /// has duplicates, NULLs and gaps in its key range.
+    #[rstest]
+    #[tokio::test]
+    async fn dynamic_filter_keeps_every_build_key(
+        #[values("sparse", "dense", "string", "float", "composite")] keys: &str,
+        #[values(JoinType::Inner, JoinType::LeftSemi)] join_type: JoinType,
+        #[values(false, true)] migration: bool,
+        #[values(NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull)]
+        null_equality: NullEquality,
+        #[values(1, 3)] partitions: usize,
+    ) -> Result<()> {
+        use arrow::compute::cast;
+
+        // A filter can take the keys of each partition in batches of 8192 hashes,
+        // whatever the session `batch_size` is. Each partition has more keys than
+        // that, so the test covers full batches. With forced collisions all keys
+        // share one hash chain, which makes many keys too slow.
+        let num_keys = if cfg!(feature = "force_hash_collisions") {
+            200
+        } else {
+            10_000 * partitions as i64
+        };
+        // Row `i` has key `i % num_keys`, so each key has two rows
+        let column = |f: fn(i64) -> Option<i64>| -> Int64Array {
+            (0..2 * num_keys).map(|i| f(i % num_keys)).collect()
+        };
+        let with_nulls: fn(i64) -> Option<i64> = |k| (k % 50 != 7).then_some(k * 2);
+        let columns: Vec<ArrayRef> = match keys {
+            "sparse" => vec![Arc::new(column(|k| {
+                (k % 50 != 7).then_some((k - 100) * 7919)
+            }))],
+            // A NULL key that can match excludes the dense layout
+            "dense" if null_equality == NullEquality::NullEqualsNull => {
+                vec![Arc::new(column(|k| Some((k - 100) * 2)))]
+            }
+            "dense" => vec![Arc::new(column(with_nulls))],
+            "string" => vec![cast(&column(with_nulls), &DataType::Utf8)?],
+            "float" => vec![cast(&column(with_nulls), &DataType::Float64)?],
+            "composite" => vec![
+                Arc::new(column(with_nulls)),
+                cast(&column(|k| (k % 50 != 9).then_some(k)), &DataType::Utf8)?,
+            ],
+            _ => unreachable!(),
+        };
+        let fields: Vec<_> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Field::new(format!("k{i}"), c.data_type().clone(), true))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+        let on: JoinOn = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let key: PhysicalExprRef = Arc::new(Column::new(f.name(), i));
+                (Arc::clone(&key), key)
+            })
+            .collect();
+        let input = || -> Result<Arc<dyn ExecutionPlan>> {
+            let exec = TestMemoryExec::try_new_exec(
+                &[vec![batch.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?;
+            let keys = on.iter().map(|(key, _)| Arc::clone(key)).collect();
+            let partitioning = Partitioning::Hash(keys, partitions);
+            Ok(Arc::new(RepartitionExec::try_new(exec, partitioning)?))
+        };
+        let (mut join, filter) = hash_join_with_dynamic_filter_and_mode(
+            input()?,
+            input()?,
+            on.clone(),
+            join_type,
+            PartitionMode::Partitioned,
+        )?;
+        join.null_equality = null_equality;
+
+        let mut config = SessionConfig::new();
+        let options = config.options_mut();
+        options.optimizer.hash_join_inlist_pushdown_max_size = 0;
+        options.execution.enable_migration_hash_join = migration;
+        options.execution.perfect_hash_join_small_build_threshold =
+            if keys == "dense" { 1 << 20 } else { 0 };
+        options.execution.perfect_hash_join_min_key_density = f64::INFINITY;
+        let task_ctx = Arc::new(TaskContext::default().with_session_config(config));
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+        let batches = crate::execution_plan::collect(Arc::clone(&join), task_ctx).await?;
+        assert_phj_used(&join.metrics().unwrap(), keys == "dense");
+
+        let can_match: Vec<bool> = (0..batch.num_rows())
+            .map(|row| {
+                null_equality == NullEquality::NullEqualsNull
+                    || batch.columns().iter().all(|key| key.is_valid(row))
+            })
+            .collect();
+        let matching = can_match.iter().filter(|m| **m).count();
+        // Every row has one twin. All rows with a NULL key are equal, except in
+        // the composite case, where the other column tells them apart.
+        let nulls = batch.column(0).null_count();
+        let expected = match join_type {
+            JoinType::LeftSemi => matching,
+            _ if null_equality == NullEquality::NullEqualsNull && keys != "composite" => {
+                (matching - nulls) * 2 + nulls * nulls
+            }
+            _ => matching * 2,
+        };
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            expected
+        );
+
+        let current = filter.current()?;
+        let kept = current.evaluate(&batch)?.into_array(batch.num_rows())?;
+        for (row, can_match) in can_match.into_iter().enumerate() {
+            assert!(
+                !can_match || (kept.is_valid(row) && kept.as_boolean().value(row)),
+                "row {row}: {current}"
+            );
+        }
         Ok(())
     }
 

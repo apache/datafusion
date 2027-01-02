@@ -1,0 +1,12 @@
+subgroup mark
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q11_mark_or
+DATASET=clustered
+
+run
+-- EXISTS under OR, which decorrelates to a mark join whose boolean column the filter
+-- reads.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE l.p = 0 OR EXISTS (SELECT 1 FROM r WHERE l.a < r.b_sel);

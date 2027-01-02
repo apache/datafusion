@@ -1,0 +1,11 @@
+subgroup mark
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q12_mark_select
+DATASET=clustered
+
+run
+-- EXISTS in the SELECT list, a mark join whose column is projected. The aggregate keeps
+-- the output to one row.
+SELECT count(*) FILTER (WHERE e) AS n, coalesce(sum(v) FILTER (WHERE e), 0) AS v_sum
+FROM (SELECT v, EXISTS (SELECT 1 FROM r WHERE l.a < r.b_half) AS e FROM l) t;

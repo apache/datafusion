@@ -97,7 +97,7 @@ impl<T: Debug + Clone + PartialEq + Eq + PartialOrd + DFHeapSize> DFHeapSize
     for Precision<T>
 {
     fn heap_size(&self, ctx: &mut DFHeapSizeCtx) -> usize {
-        self.get_value().map_or_else(|| 0, |v| v.heap_size(ctx))
+        self.get_value().map_or(0, |v| v.heap_size(ctx))
     }
 }
 

@@ -82,6 +82,30 @@ impl SpilledRowSizes {
         })
     }
 
+    /// Returns how many leading rows from `rows` fit in `max_batch_bytes`.
+    /// Always returns at least one row when `rows` is non-empty.
+    pub(crate) fn rows_within(
+        &self,
+        rows: impl ExactSizeIterator<Item = usize>,
+        max_batch_bytes: usize,
+    ) -> usize {
+        let len = rows.len();
+        if let Some(row_bytes) = self.fixed() {
+            return (max_batch_bytes / row_bytes.max(1)).max(1).min(len);
+        }
+        if self.max_row().saturating_mul(len) <= max_batch_bytes {
+            return len;
+        }
+        let mut bytes = 0usize;
+        for (count, row) in rows.enumerate() {
+            bytes = bytes.saturating_add(self.row(row));
+            if count > 0 && bytes > max_batch_bytes {
+                return count;
+            }
+        }
+        len
+    }
+
     /// Returns the columns with dictionaries whose values are mostly unique.
     /// Their rows count the values their keys reference, so batches taken
     /// from them must be compacted to hold only those values (see

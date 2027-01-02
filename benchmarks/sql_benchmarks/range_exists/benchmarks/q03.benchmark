@@ -1,0 +1,12 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q03_semi_sel_scrambled
+DATASET=scrambled
+
+run
+-- As q01 over the scrambled layout, where no row group can be skipped. The control for
+-- pruning: what a plan gains here comes from the join work alone.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.a < r.b_sel);
