@@ -110,3 +110,78 @@ from (select "B.C" from t) as t_("x.y");
 
 statement ok
 drop table t;
+
+# A function called by an alias is named after its call. The aliases of the calls
+# in its arguments are left out of that name.
+# (https://github.com/apache/datafusion/issues/28592)
+
+statement ok
+create table t (x double, a double[]) as values (1.5, [1.0, 2.0]), (1.5, null), (4.5, null);
+
+statement ok
+set datafusion.explain.logical_plan_only = true;
+
+# scalar functions
+query TT
+explain select pow(pow(pow(x, 2), 2), 2) from t;
+----
+logical_plan
+01)Projection: power(power(power(t.x, Float64(2)) AS pow(t.x,Int64(2)), Float64(2)) AS pow(power(t.x, Int64(2)),Int64(2)), Float64(2)) AS pow(power(power(t.x, Int64(2)), Int64(2)),Int64(2))
+02)--TableScan: t projection=[x]
+
+# the call can be anywhere in the argument
+query TT
+explain select pow(cast(pow(x, 2) as int) + 1, 2) from t;
+----
+logical_plan
+01)Projection: power(CAST(CAST(CAST(power(t.x, Float64(2)) AS pow(t.x,Int64(2)) AS Int32) AS Int64) + Int64(1) AS Float64), Float64(2)) AS pow(CAST(power(t.x, Int64(2)) AS Int32) + Int64(1),Int64(2))
+02)--TableScan: t projection=[x]
+
+# aggregate functions
+query TT
+explain select mean(pow(x, 2)) from t;
+----
+logical_plan
+01)Projection: avg(pow(t.x,Int64(2))) AS mean(power(t.x, Int64(2)))
+02)--Aggregate: groupBy=[[]], aggr=[[avg(power(t.x, Float64(2)) AS pow(t.x,Int64(2)))]]
+03)----TableScan: t projection=[x]
+
+# window functions
+query TT
+explain select mean(pow(x, 2)) over () from t;
+----
+logical_plan
+01)Projection: avg(pow(t.x,Int64(2))) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS mean(power(t.x, Int64(2)))
+02)--WindowAggr: windowExpr=[[avg(power(t.x, Float64(2)) AS pow(t.x,Int64(2))) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+03)----TableScan: t projection=[x]
+
+# higher-order functions
+statement ok
+set datafusion.sql_parser.dialect = databricks;
+
+query TT
+explain select list_transform(list_transform(a, v -> pow(v, 2)), v -> v + 1) from t;
+----
+logical_plan
+01)Projection: array_transform(array_transform(t.a, (v) -> power(v, Float64(2)) AS pow(v,Int64(2))) AS list_transform(t.a,(v) -> power(v, Int64(2))), (v) -> v + Float64(1)) AS list_transform(array_transform(t.a, (v) -> power(v, Int64(2))),(v) -> v + Int64(1))
+02)--TableScan: t projection=[a]
+
+statement ok
+reset datafusion.sql_parser.dialect;
+
+statement ok
+reset datafusion.explain.logical_plan_only;
+
+# arguments that differ only in DISTINCT keep different names
+query RR
+select pow(mean(x), 2), pow(mean(distinct x), 2) from t;
+----
+6.25 9
+
+query RR
+select unnest([pow(mean(x), 2)]) as a, unnest([pow(mean(distinct x), 2)]) as b from t;
+----
+6.25 9
+
+statement ok
+drop table t;

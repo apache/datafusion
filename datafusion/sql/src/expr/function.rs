@@ -51,6 +51,22 @@ pub fn suggest_valid_function(
     find_closest_match(valid_funcs, input_function_name)
 }
 
+/// Returns the output name of a function called by one of its aliases, such as
+/// `my_alias(arg1,arg2)`.
+///
+/// Aliases inside the arguments, such as those of other calls by an alias, are left
+/// out: `Display` writes both the aliased expression and its name, which would double
+/// the name at each level of nesting. The expression is kept rather than the name
+/// because the name of `mean(DISTINCT x)` is just `mean(x)`.
+fn alias_call_name(name: &str, args: &[Expr]) -> String {
+    let arg_names = args
+        .iter()
+        .map(|arg| arg.clone().unalias_nested().data.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{name}({arg_names})")
+}
+
 /// Find the closest matching string to the target string in the candidates list,
 /// using edit distance (case insensitive).
 /// Returns `None` if `candidates` is empty or no candidate is close enough.
@@ -383,13 +399,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // If the function is called by an alias, a verbose string representation is created
                 // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
                 // to ensure the output column name matches the user's query.
-                let arg_names = inner
-                    .args
-                    .iter()
-                    .map(|arg| arg.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let verbose_alias = format!("{name}({arg_names})");
+                let verbose_alias = alias_call_name(&name, &inner.args);
 
                 return Ok(Expr::ScalarFunction(inner).alias(verbose_alias));
             }
@@ -561,13 +571,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // If the function is called by an alias, a verbose string representation is created
                 // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
                 // to ensure the output column name matches the user's query.
-                let arg_names = inner
-                    .args
-                    .iter()
-                    .map(|arg| arg.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let verbose_alias = format!("{name}({arg_names})");
+                let verbose_alias = alias_call_name(&name, &inner.args);
 
                 return Ok(Expr::HigherOrderFunction(inner).alias(verbose_alias));
             }
@@ -765,14 +769,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     // If the function is called by an alias, a verbose string representation is created
                     // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
                     // to ensure the output column name matches the user's query.
-                    let arg_names = inner
-                        .params
-                        .args
-                        .iter()
-                        .map(|arg| arg.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let verbose_alias = format!("{name}({arg_names})");
+                    let verbose_alias = alias_call_name(&name, &inner.params.args);
 
                     return Ok(Expr::WindowFunction(Box::new(inner)).alias(verbose_alias));
                 }
@@ -945,14 +942,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     // If the function is called by an alias, a verbose string representation is created
                     // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
                     // to ensure the output column name matches the user's query.
-                    let arg_names = inner
-                        .params
-                        .args
-                        .iter()
-                        .map(|arg| arg.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let verbose_alias = format!("{name}({arg_names})");
+                    let verbose_alias = alias_call_name(&name, &inner.params.args);
 
                     return Ok(Expr::AggregateFunction(inner).alias(verbose_alias));
                 }
