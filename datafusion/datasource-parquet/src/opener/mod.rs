@@ -78,7 +78,11 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::bloom_filter::Sbbf;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder};
+use parquet::file::metadata::{
+    PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+};
+use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 
 /// Morselizer-level state for virtual columns, precomputed once per scan
 /// partition so each file skips the validator walks, `null_replacements`
@@ -1485,23 +1489,40 @@ impl RowGroupsPrunedParquetOpen {
 
     /// Load the page index if pruning requires it and metadata did not include it.
     async fn load_page_index(mut self) -> Result<Self> {
-        self.prepared.loaded.reader_metadata = load_page_index(
-            self.prepared.loaded.reader_metadata.clone(),
-            &mut self.prepared.loaded.prepared.async_file_reader,
-            self.prepared
-                .loaded
-                .options
+        let loaded = &mut self.prepared.loaded;
+        let options = loaded
+            .options
+            .clone()
+            .with_offset_index_policy(PageIndexPolicy::Optional)
+            .with_column_index_policy(
+                if self.prepared.page_pruning_predicate.is_some() {
+                    PageIndexPolicy::Optional
+                } else {
+                    PageIndexPolicy::Skip
+                },
+            );
+        let metadata = loaded.reader_metadata.metadata();
+        let input = &mut loaded.prepared.async_file_reader;
+        loaded.reader_metadata = if metadata.page_index().is_none()
+            && self.row_groups.remaining_row_group_count() < metadata.num_row_groups()
+            && let Some(index) = load_selected_page_index(
+                metadata,
+                &self.row_groups,
+                options.column_index_policy() != PageIndexPolicy::Skip,
+                input,
+            )
+            .await?
+        {
+            let metadata = metadata
+                .as_ref()
                 .clone()
-                .with_offset_index_policy(PageIndexPolicy::Optional)
-                .with_column_index_policy(
-                    if self.prepared.page_pruning_predicate.is_some() {
-                        PageIndexPolicy::Optional
-                    } else {
-                        PageIndexPolicy::Skip
-                    },
-                ),
-        )
-        .await?;
+                .into_builder()
+                .set_page_index(Some(Arc::new(index)))
+                .build();
+            ArrowReaderMetadata::try_new(Arc::new(metadata), options)?
+        } else {
+            load_page_index(loaded.reader_metadata.clone(), input, options).await?
+        };
 
         Ok(self)
     }
@@ -2099,6 +2120,86 @@ fn create_initial_plan(
         // default to scanning all row groups
         (None, None) => Ok(ParquetAccessPlan::new_all(row_group_count)),
     }
+}
+
+/// The Parquet metadata reader fetches one span even with a row group mask.
+/// Column and offset indexes are separate runs, so that span can include most
+/// of the file's indexes even when only one row group survives.
+async fn load_selected_page_index<T: AsyncFileReader>(
+    metadata: &ParquetMetaData,
+    groups: &RowGroupAccessPlanFilter,
+    need_columns: bool,
+    input: &mut T,
+) -> Result<Option<PageIndex>> {
+    enum Index {
+        Column(usize, usize, parquet::basic::Type),
+        Offset(usize, usize),
+    }
+    let mut entries = Vec::new();
+    for row in groups.row_group_indexes() {
+        for (leaf, column) in metadata.row_group(row).columns().iter().enumerate() {
+            // Only the Parquet metadata reader has access to the file decryptor.
+            #[cfg(feature = "parquet_encryption")]
+            if column.crypto_metadata().is_some() {
+                return Ok(None);
+            }
+            if need_columns && let Some(range) = column.column_index_range() {
+                entries.push((range, Index::Column(row, leaf, column.column_type())));
+            }
+            if let Some(range) = column.offset_index_range() {
+                entries.push((range, Index::Offset(row, leaf)));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    // A reader may implement get_byte_ranges as a loop of individual reads.
+    // Group adjacent entries without assuming any order in the file.
+    entries.sort_unstable_by_key(|(range, _)| range.start);
+    let runs = entries.chunk_by(|a, b| a.0.end == b.0.start);
+    let ranges: Vec<_> = runs
+        .clone()
+        .map(|run| run[0].0.start..run[run.len() - 1].0.end)
+        .collect();
+    let num_ranges = ranges.len();
+    let buffers = input.get_byte_ranges(ranges).await?;
+    if buffers.len() != num_ranges {
+        return exec_err!("Unexpected number of Parquet page index ranges");
+    }
+
+    let mut builder = PageIndexBuilder::try_new(
+        metadata.num_row_groups(),
+        metadata.file_metadata().schema_descr().num_columns(),
+    )?;
+    for (run, bytes) in runs.zip(buffers) {
+        let mut bytes = bytes.as_ref();
+        for (range, index) in run {
+            let size = (range.end - range.start) as usize;
+            let Some((buffer, rest)) = bytes.split_at_checked(size) else {
+                return exec_err!("Truncated Parquet page index");
+            };
+            bytes = rest;
+            match *index {
+                Index::Column(row, leaf, ty) => {
+                    builder.try_put_column_index(
+                        decode_column_index(buffer, ty)?,
+                        row,
+                        leaf,
+                    )?;
+                }
+                Index::Offset(row, leaf) => {
+                    builder.try_put_offset_index(
+                        decode_offset_index(buffer)?,
+                        row,
+                        leaf,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(Some(builder.try_build()?))
 }
 
 /// Returns a `ArrowReaderMetadata` with the page index loaded, loading
@@ -5489,6 +5590,64 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_page_index_skips_pruned_row_groups() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let values: Vec<i32> = (0..8192).collect();
+        let batch = record_batch!(("a", Int32, values)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(256))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(8)
+            .set_write_batch_size(8)
+            .set_dictionary_enabled(false)
+            .build();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let metrics = ExecutionPlanMetricsSet::new();
+        let predicate = col("a").eq(lit(300i32)).or(col("a").eq(lit(7800i32)));
+        let opener = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_predicate(logical2physical(&predicate, &schema))
+            .with_schema(schema)
+            .with_enable_page_index(true)
+            .with_row_group_stats_pruning(true)
+            .with_pushdown_filters(true)
+            .with_metrics(metrics.clone())
+            .build();
+        let file = PartitionedFile::new("test.parquet".to_string(), data_len as u64);
+        let loaded = opener
+            .prepare_open_file(file.clone())
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        let metadata = loaded.reader_metadata.metadata();
+        assert_eq!(metadata.num_row_groups(), 32);
+        // Only row groups 1 and 30 can match. Include their entire data
+        // chunks in the budget so this does not depend on page coalescing.
+        let budget: usize = [1, 30]
+            .into_iter()
+            .map(|row| {
+                let column = metadata.row_group(row).column(0);
+                column.compressed_size() as usize
+                    + column.column_index_length().unwrap() as usize
+                    + column.offset_index_length().unwrap() as usize
+            })
+            .sum();
+        let before = counter_metric_value(&metrics, "bytes_scanned");
+        let result = collect_int32_values(open_file(&opener, file).await.unwrap()).await;
+        assert_eq!(result, [300, 7800]);
+        let scanned = counter_metric_value(&metrics, "bytes_scanned") - before;
+        assert!(scanned <= budget, "{scanned} > {budget}");
+    }
+
+    #[tokio::test]
     async fn test_load_page_index_policies_and_cached_offset_index() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
@@ -5572,6 +5731,7 @@ mod test {
         let schema = batch.schema();
         let props = WriterProperties::builder()
             .set_writer_version(WriterVersion::PARQUET_1_0)
+            .set_max_row_group_row_count(Some(5_000))
             .set_dictionary_enabled(false)
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_data_page_row_count_limit(100)
@@ -5584,10 +5744,11 @@ mod test {
             Some(props),
         )
         .await;
-        let mut plan = ParquetAccessPlan::new_all(1);
+        let mut plan = ParquetAccessPlan::new_all(2);
+        plan.skip(0);
         plan.scan_selection(
-            0,
-            RowSelection::from(vec![RowSelector::skip(9_900), RowSelector::select(100)]),
+            1,
+            RowSelection::from(vec![RowSelector::skip(4_900), RowSelector::select(100)]),
         );
         let file = PartitionedFile::new("test.parquet".to_string(), data_len as u64)
             .with_extension(plan);
