@@ -668,4 +668,99 @@ mod tests {
         collect_under_limit(&plan, 64 * 1024).await?;
         Ok(())
     }
+
+    /// Reproduces the clustered partial aggregation memory-pressure case for
+    /// `MinMaxBytesAccumulator`: 8,192 distinct sorted keys with one-byte `Utf8`
+    /// values, followed by a second batch repeating the boundary key (updating
+    /// the surviving group) and adding one more key under a 64 KiB memory pool.
+    #[tokio::test]
+    async fn completed_groups_release_min_max_bytes_scratch() -> Result<()> {
+        use arrow::array::StringArray;
+        use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        // Repeat the boundary key 8191 with "m" so key 8191 keeps its batch 1
+        // winning value ("a" for MIN, "z" for MAX), detecting any accidental loss
+        // of the surviving group's accumulated value during memory reclamation.
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![8191, 8192])),
+                Arc::new(StringArray::from(vec!["m", "k"])),
+            ],
+        )?;
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("k", &schema)?)])
+                .unwrap();
+
+        for (udaf, expected_boundary) in [(min_udaf(), "a"), (max_udaf(), "z")] {
+            let mut batch1_vals = vec!["m"; 8192];
+            batch1_vals[8191] = expected_boundary;
+            let batch1 = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..8192)),
+                    Arc::new(StringArray::from(batch1_vals)),
+                ],
+            )?;
+            let input = TestMemoryExec::try_new(
+                &[vec![batch1, batch2.clone()]],
+                Arc::clone(&schema),
+                None,
+            )?
+            .try_with_sort_information(vec![ordering.clone()])?;
+            let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+
+            let plan = AggregateExec::try_new(
+                AggregateMode::Partial,
+                PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]),
+                vec![Arc::new(
+                    AggregateExprBuilder::new(
+                        Arc::clone(&udaf),
+                        vec![col("v", &schema)?],
+                    )
+                    .schema(Arc::clone(&schema))
+                    .alias(udaf.name())
+                    .build()?,
+                )],
+                vec![None],
+                Arc::clone(&input) as _,
+                Arc::clone(&schema),
+            )?;
+            assert_eq!(plan.group_clustering_mode(), &GroupClusteringMode::Full);
+            assert_output_unchanged_under_limit(&plan, 64 * 1024).await?;
+
+            let batches = collect_under_limit(&plan, 64 * 1024).await?;
+            let emitted: Vec<(i64, String)> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let keys = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let vals = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..batch.num_rows())
+                        .map(move |i| (keys.value(i), vals.value(i).to_string()))
+                })
+                .collect();
+            assert_eq!(emitted.len(), 8193);
+            assert!(
+                emitted[..8191]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (k, v))| { *k == i as i64 && v == "m" })
+            );
+            assert_eq!(emitted[8191], (8191, expected_boundary.to_string()));
+            assert_eq!(emitted[8192], (8192, "k".to_string()));
+        }
+        Ok(())
+    }
 }
