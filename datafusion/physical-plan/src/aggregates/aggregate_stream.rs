@@ -28,7 +28,6 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{BinaryExpr, lit};
 use futures::stream::BoxStream;
 use itertools::Itertools;
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -56,7 +55,7 @@ struct AggregateStreamInner {
     mode: AggregateMode,
     input: SendableRecordBatchStream,
     aggregate_arguments: Vec<Vec<AggregateArgument>>,
-    filters: Vec<Option<AggregateFilter>>,
+    filters: Vec<AggregateFilter>,
     aggregate_argument_metrics: AggregateArgumentMetrics,
     aggregate_accumulator_metrics: AggregateAccumulatorMetrics,
 
@@ -285,7 +284,6 @@ impl AggregateStream {
         partition: usize,
     ) -> Result<Self> {
         let agg_schema = Arc::clone(&agg.schema);
-        let agg_filter_expr = agg.clone_filter_exprs();
 
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let input = agg.input.execute(partition, Arc::clone(context))?;
@@ -301,18 +299,9 @@ impl AggregateStream {
                         .collect::<Result<Vec<_>>>()
                 })
                 .collect::<Result<_>>()?;
-        let filters = match agg.mode.input_mode() {
-            AggregateInputMode::Raw => agg_filter_expr
-                .iter()
-                .zip(&aggregate_arguments)
-                .map(|(filter, arguments)| {
-                    filter.as_ref().map(|predicate| {
-                        AggregateFilter::new(Arc::clone(predicate), arguments)
-                    })
-                })
-                .collect(),
-            AggregateInputMode::Partial => agg.aggr_expr().iter().map(|_| None).collect(),
-        };
+
+        let filters = agg.aggregate_filters();
+
         let aggregate_labels = agg
             .aggr_expr()
             .iter()
@@ -490,7 +479,7 @@ impl RecordBatchStream for AggregateStream {
     }
 }
 
-/// Perform group-by aggregation for the given [`RecordBatch`].
+/// Aggregate the given [`RecordBatch`] without grouping.
 ///
 /// If successful, this returns the additional number of bytes that were allocated during this process.
 ///
@@ -500,61 +489,72 @@ fn aggregate_batch(
     batch: &RecordBatch,
     accumulators: &mut [AccumulatorItem],
     arguments: &mut [Vec<AggregateArgument>],
-    filters: &mut [Option<AggregateFilter>],
+    filters: &mut [AggregateFilter],
     aggregate_argument_metrics: &AggregateArgumentMetrics,
     aggregate_accumulator_metrics: &AggregateAccumulatorMetrics,
 ) -> Result<usize> {
     let mut allocated = 0usize;
 
     // 1.1 iterate accumulators and respective expressions together
-    // 1.2 select the rows passing the aggregate FILTER, if any (only the
-    //     columns the arguments read are copied)
-    // 1.3 evaluate expressions
-    // 1.4 update / merge accumulators with the expressions' values
+    // 1.2 if filtered, select rows once per FILTER and compact only the
+    //     columns each set of arguments reads
+    // 1.3 evaluate expressions on the selected rows
+    // 1.4 update / merge the accumulator
 
-    // 1.1
-    accumulators
-        .iter_mut()
-        .zip(arguments)
-        .zip(filters)
-        .enumerate()
-        .try_for_each(|(index, ((accum, arguments), filter))| {
-            // 1.2 and 1.3
-            let values = aggregate_argument_metrics.time(index, || {
-                let batch = match filter {
-                    Some(filter) => {
-                        let selection = filter.evaluate(batch)?;
-                        filter.selected_batch(batch, &selection)?
-                    }
-                    None => Some(Cow::Borrowed(batch)),
-                };
-                arguments
-                    .iter_mut()
-                    .map(|argument| match &batch {
-                        Some(batch) => argument.evaluate(batch.as_ref()),
-                        None => Ok(argument.null_array(0)),
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?;
-
-            // 1.4
-            let size_pre = accum.size();
-            let res = match mode.input_mode() {
-                AggregateInputMode::Raw => aggregate_accumulator_metrics.time(
-                    index,
-                    AccumulatorPhase::Update,
-                    || accum.update_batch(&values),
-                ),
-                AggregateInputMode::Partial => aggregate_accumulator_metrics.time(
-                    index,
-                    AccumulatorPhase::Merge,
-                    || accum.merge_batch(&values),
-                ),
-            };
-            let size_post = accum.size();
-            allocated += size_post.saturating_sub(size_pre);
-            res
+    let mut update = |index: usize,
+                      accum: &mut AccumulatorItem,
+                      args: &mut [AggregateArgument],
+                      selected: Option<&RecordBatch>| {
+        // 1.3
+        let values = aggregate_argument_metrics.time(index, || {
+            args.iter_mut()
+                .map(|argument| match selected {
+                    Some(batch) => argument.evaluate(batch),
+                    None => Ok(argument.null_array(0)),
+                })
+                .collect::<Result<Vec<_>>>()
         })?;
+
+        // 1.4
+        let size_pre = accum.size();
+        let res = match mode.input_mode() {
+            AggregateInputMode::Raw => aggregate_accumulator_metrics.time(
+                index,
+                AccumulatorPhase::Update,
+                || accum.update_batch(&values),
+            ),
+            AggregateInputMode::Partial => {
+                aggregate_accumulator_metrics.time(index, AccumulatorPhase::Merge, || {
+                    accum.merge_batch(&values)
+                })
+            }
+        };
+        allocated += accum.size().saturating_sub(size_pre);
+        res
+    };
+
+    if filters.is_empty() {
+        // 1.1
+        for (index, (accum, args)) in accumulators.iter_mut().zip(arguments).enumerate() {
+            update(index, accum, args, Some(batch))?;
+        }
+    } else {
+        // 1.2 filter order can differ from accumulator order. Use the
+        //     original index for both the accumulator and its arguments.
+        AggregateFilter::for_each(
+            filters,
+            batch,
+            aggregate_argument_metrics,
+            |index, _, selected| {
+                update(
+                    index,
+                    &mut accumulators[index],
+                    &mut arguments[index],
+                    selected,
+                )
+            },
+        )?;
+    }
 
     Ok(allocated)
 }

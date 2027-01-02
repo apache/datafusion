@@ -55,7 +55,7 @@ impl ClusteredAggregateTable<PartialMarker> {
             state_schema,
             &agg.group_clustering_mode,
             &AggregateMode::Partial,
-            agg.filter_expr().to_vec(),
+            agg.aggregate_filters(),
             metrics,
         )
     }

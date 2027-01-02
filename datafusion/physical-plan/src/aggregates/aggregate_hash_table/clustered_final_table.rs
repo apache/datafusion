@@ -43,7 +43,7 @@ impl ClusteredAggregateTable<FinalMarker> {
             Arc::clone(input_schema),
             group_clustering_mode,
             &AggregateMode::Final,
-            vec![None; agg.aggr_expr().len()],
+            vec![],
             metrics,
         )
     }
