@@ -24,14 +24,15 @@ use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
-use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties,
     ReplaceChildrenOptions,
 };
 
@@ -70,11 +71,12 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
             .map(|t| t.data)?;
 
         // Push what can already descend, then split the projections that are
-        // stuck above a `RepartitionExec`. The split needs no cleanup pass of
-        // its own: the outer projection it leaves either keeps every expression
-        // a plain column, and is then no narrower than the widened child, or it
-        // narrows and holds a computed one. `RepartitionExec` declines both, it
-        // is not removable because it renames, and nothing else moved.
+        // stuck above a chain of column-transparent operators (a repartition, a
+        // coalesce, a limit, a merge) that decline an ordinary swap. The split
+        // needs no cleanup pass of its own: the outer projection it leaves either
+        // keeps every expression a plain column, and is then no narrower than the
+        // widened child, or it narrows and holds a computed one. The transparent
+        // hosts decline both, are not removable, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         // `OutputRequirementExec` declares the ordering of the query. In a plan
         // without one, an operator that needs a global ordering, such as a sort or a
@@ -541,11 +543,31 @@ fn split_projections(
     )
 }
 
+/// Walks the chain of transparent hosts below `projection`, following
+/// [`ExecutionPlan::leaf_split_transparent_child`] for as long as it returns
+/// `Some`. Returns the hosts outermost-first and the first non-transparent node,
+/// which is where the leaf projection must be absorbed. An empty host list means
+/// the projection's input is not a transparent host.
+fn transparent_host_chain(
+    projection: &ProjectionExec,
+) -> (Vec<Arc<dyn ExecutionPlan>>, Arc<dyn ExecutionPlan>) {
+    let mut hosts = vec![];
+    let mut current = Arc::clone(projection.input());
+    while let Some(child) = current.leaf_split_transparent_child() {
+        let child = Arc::clone(child);
+        hosts.push(current);
+        current = child;
+    }
+    (hosts, current)
+}
+
 /// Splits a `ProjectionExec` that mixes leaf expressions with ones that must
 /// stay in place, moving the leaves into a projection the source absorbs.
 ///
-/// Only applies to a `ProjectionExec` directly above a round robin
-/// `RepartitionExec` (see example below).
+/// Only applies to a `ProjectionExec` above a chain of transparent hosts (each
+/// one a [`ExecutionPlan::leaf_split_transparent_child`], e.g. a round robin
+/// `RepartitionExec`, a `GlobalLimitExec`, or a `CoalescePartitionsExec`) whose
+/// bottom child absorbs the leaf projection (see example below).
 ///
 /// `benefits_from_input_partitioning` is true as soon as any expression is
 /// `KeepInPlace`, which both inserts a `RepartitionExec` below the projection
@@ -623,13 +645,8 @@ fn try_split_leaf_projection(
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
         return Ok(None);
     };
-    let Some(repartition) = projection.input().downcast_ref::<RepartitionExec>() else {
-        return Ok(None);
-    };
-    // Hash and Range partitioning reference columns by index, which would have
-    // to be remapped against the rewritten child schema. Round robin carries no
-    // column references, and is what `EnsureRequirements` inserts here.
-    if !matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_)) {
+    let (hosts, child) = transparent_host_chain(projection);
+    if hosts.is_empty() {
         return Ok(None);
     }
 
@@ -638,10 +655,9 @@ fn try_split_leaf_projection(
         return Ok(None);
     }
 
-    let child = repartition.input();
     let passthrough_indices =
-        choose_passthrough(plan, projection, child, &leaves, order_matters)?;
-    let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
+        choose_passthrough(plan, projection, &hosts, &child, &leaves, order_matters)?;
+    let lower_projection = lower_projection(&child, &leaves, &passthrough_indices)?;
 
     // Only commit the split if the child really absorbs the leaf projection.
     // Otherwise this would just add a projection that helps nobody.
@@ -649,8 +665,14 @@ fn try_split_leaf_projection(
         return Ok(None);
     };
 
-    let split =
-        rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
+    let split = rebuild_split(
+        projection,
+        &leaves,
+        &passthrough_indices,
+        &hosts,
+        &child,
+        new_child,
+    )?;
     // The columns were chosen before the lower projection moved, and the operator
     // that absorbs it recomputes its own properties.
     Ok((keeps_equivalences(plan, &split)?
@@ -666,6 +688,7 @@ fn try_split_leaf_projection(
 fn choose_passthrough(
     plan: &Arc<dyn ExecutionPlan>,
     projection: &ProjectionExec,
+    hosts: &[Arc<dyn ExecutionPlan>],
     child: &Arc<dyn ExecutionPlan>,
     leaves: &[Arc<dyn PhysicalExpr>],
     order_matters: bool,
@@ -681,7 +704,8 @@ fn choose_passthrough(
         return Ok(indices);
     }
     let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
-    let split = rebuild_split(projection, leaves, &indices, child, lower_projection)?;
+    let split =
+        rebuild_split(projection, leaves, &indices, hosts, child, lower_projection)?;
 
     // A property of the output can depend on a column that no expression reads.
     // With `CAST(c) = a + b`, input sorted by `c` sorts `a + b`, but the order cannot
@@ -739,12 +763,13 @@ fn lower_projection(
     ProjectionExec::try_new(lower_exprs, Arc::clone(child))
 }
 
-/// Returns `projection` over its repartition of `new_child`, which outputs what
-/// [`lower_projection`] of `child` does.
+/// Returns `projection` over the transparent host chain rebuilt on `new_child`,
+/// which outputs what [`lower_projection`] of `child` does.
 fn rebuild_split(
     projection: &ProjectionExec,
     leaves: &[Arc<dyn PhysicalExpr>],
     passthrough_indices: &[usize],
+    hosts: &[Arc<dyn ExecutionPlan>],
     child: &Arc<dyn ExecutionPlan>,
     new_child: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -765,17 +790,55 @@ fn rebuild_split(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // The child gained the leaf columns, so the repartition's properties have to
+    // Rebuild the transparent host chain, innermost first, on top of the child
+    // that gained the leaf columns. Each host is column-transparent, so its
+    // output widens with the appended columns; its properties therefore have to
     // be recomputed rather than carried over.
-    let new_repartition = Arc::clone(projection.input()).replace_children(
-        vec![new_child],
-        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-    )?;
+    let mut new_top = new_child;
+    for host in hosts.iter().rev() {
+        if let Some(spm) = host.downcast_ref::<SortPreservingMergeExec>() {
+            // The merge reads its sort-key columns by index. The split may have
+            // dropped or reordered the child's columns, so remap the ordering
+            // against the rewritten child (the same rewrite the outer projection
+            // gets) before rebuilding the merge on top of it. The merge is only a
+            // host when an ancestor needs its order, which keeps the sort-key
+            // columns in the projection being split (and thus in the passthrough
+            // set), so the rewrite never lands on a dropped one.
+            let remapped = spm
+                .expr()
+                .iter()
+                .map(|sort_expr| {
+                    Ok(PhysicalSortExpr {
+                        expr: rewrite_outer_expr(
+                            Arc::clone(&sort_expr.expr),
+                            leaves,
+                            passthrough_indices,
+                            child_schema.fields().len(),
+                        )?,
+                        options: sort_expr.options,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let ordering = LexOrdering::new(remapped).ok_or_else(|| {
+                internal_datafusion_err!(
+                    "projection split produced an empty merge ordering"
+                )
+            })?;
+            new_top = Arc::new(
+                SortPreservingMergeExec::new(ordering, new_top).with_fetch(spm.fetch()),
+            );
+        } else {
+            new_top = Arc::clone(host).replace_children(
+                vec![new_top],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+        }
+    }
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.
     Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
         new_exprs,
-        new_repartition,
+        new_top,
         projection.schema().as_ref(),
     )?))
 }
@@ -943,9 +1006,11 @@ mod test {
     use datafusion_physical_expr::{Distribution, ScalarFunctionExpr};
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion_physical_plan::Partitioning;
     use datafusion_physical_plan::displayable;
     use datafusion_physical_plan::empty::EmptyExec;
     use datafusion_physical_plan::filter::FilterExec;
+    use datafusion_physical_plan::repartition::RepartitionExec;
     use datafusion_physical_plan::sorts::partial_sort::PartialSortExec;
     use datafusion_physical_plan::sorts::sort::SortExec;
     use insta::assert_snapshot;

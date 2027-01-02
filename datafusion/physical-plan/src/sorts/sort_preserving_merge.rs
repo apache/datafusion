@@ -451,6 +451,16 @@ impl ExecutionPlan for SortPreservingMergeExec {
             .with_fetch(self.fetch()),
         )))
     }
+
+    fn leaf_split_transparent_child(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        // The merge keeps every input column in place, so a leaf expression may
+        // descend past it towards the scan. Its ordering reads input columns,
+        // so the rule that rewrites the child must remap that ordering against
+        // the rewritten schema (see `rebuild_split`); returning `Some` here is
+        // what signs this operator up for that remapping.
+        Some(&self.input)
+    }
+
     #[cfg(feature = "proto")]
     fn try_to_proto(
         &self,
