@@ -168,6 +168,15 @@ pub(crate) fn has_untrusted_min_max_order(
     ) {
         return true;
     }
+    // parquet.thrift `FileMetaData.column_orders`: if the reader does not support
+    // the value of this field, it MUST ignore the statistics. This applies to every
+    // physical type, not only byte arrays.
+    if column_orders
+        .and_then(|orders| orders.get(parquet_column_index))
+        .is_some_and(|order| matches!(order, ColumnOrder::UNKNOWN))
+    {
+        return true;
+    }
     requires_unsigned_byte_array_order(&column)
         && (column.sort_order() != SortOrder::UNSIGNED
             || column_orders
