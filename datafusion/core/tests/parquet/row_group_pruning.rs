@@ -427,9 +427,6 @@ async fn prune_disabled() {
 }
 
 // $bits: number of bits of the integer to test (8, 16, 32, 64)
-// $correct_bloom_filters: if false, replicates the
-// https://github.com/apache/datafusion/issues/9779 bug so that tests pass
-// if and only if Bloom filters on Int8 and Int16 columns are still buggy.
 macro_rules! int_tests {
     ($bits:expr, $fn_lt:ident, $fn_eq:ident, $fn_scalar_fun_and_eq:ident, $fn_scalar_fun:ident, $fn_complex_expr:ident, $fn_complex_expr_subtract:ident, $fn_eq_in_list:ident, $fn_eq_in_list_2:ident, $fn_eq_in_list_negated:ident) => {
         #[tokio::test]
@@ -601,7 +598,30 @@ macro_rules! int_tests {
     };
 }
 
-// int8/int16 are incorrect: https://github.com/apache/datafusion/issues/9779
+int_tests!(
+    8,
+    prune_int8_lt,
+    prune_int8_eq,
+    prune_int8_scalar_fun_and_eq,
+    prune_int8_scalar_fun,
+    prune_int8_complex_expr,
+    prune_int8_complex_expr_subtract,
+    prune_int8_eq_in_list,
+    prune_int8_eq_in_list_2,
+    prune_int8_eq_in_list_negated
+);
+int_tests!(
+    16,
+    prune_int16_lt,
+    prune_int16_eq,
+    prune_int16_scalar_fun_and_eq,
+    prune_int16_scalar_fun,
+    prune_int16_complex_expr,
+    prune_int16_complex_expr_subtract,
+    prune_int16_eq_in_list,
+    prune_int16_eq_in_list_2,
+    prune_int16_eq_in_list_negated
+);
 int_tests!(
     32,
     prune_int32_lt,
@@ -628,9 +648,6 @@ int_tests!(
 );
 
 // $bits: number of bits of the integer to test (8, 16, 32, 64)
-// $correct_bloom_filters: if false, replicates the
-// https://github.com/apache/datafusion/issues/9779 bug so that tests pass
-// if and only if Bloom filters on UInt8 and UInt16 columns are still buggy.
 macro_rules! uint_tests {
     ($bits:expr, $fn_lt:ident, $fn_eq:ident, $fn_scalar_fun_and_eq:ident, $fn_scalar_fun:ident, $fn_complex_expr:ident, $fn_eq_in_list:ident, $fn_eq_in_list_2:ident, $fn_eq_in_list_negated:ident) => {
         #[tokio::test]
@@ -771,7 +788,28 @@ macro_rules! uint_tests {
     };
 }
 
-// uint8/uint16 are incorrect: https://github.com/apache/datafusion/issues/9779
+uint_tests!(
+    8,
+    prune_uint8_lt,
+    prune_uint8_eq,
+    prune_uint8_scalar_fun_and_eq,
+    prune_uint8_scalar_fun,
+    prune_uint8_complex_expr,
+    prune_uint8_eq_in_list,
+    prune_uint8_eq_in_list_2,
+    prune_uint8_eq_in_list_negated
+);
+uint_tests!(
+    16,
+    prune_uint16_lt,
+    prune_uint16_eq,
+    prune_uint16_scalar_fun_and_eq,
+    prune_uint16_scalar_fun,
+    prune_uint16_complex_expr,
+    prune_uint16_eq_in_list,
+    prune_uint16_eq_in_list_2,
+    prune_uint16_eq_in_list_negated
+);
 uint_tests!(
     32,
     prune_uint32_lt,
@@ -794,6 +832,72 @@ uint_tests!(
     prune_uint64_eq_in_list_2,
     prune_uint64_eq_in_list_negated
 );
+
+// `Scenario::Int` / `Scenario::UInt` do not contain type extrema (`i8::MIN`,
+// `u8::MAX`, `u16` > 255). They do contain the hashes that used to false-negative:
+// negatives (sign-extend `i8`/`i16` to INT32) and `u8`/`u16` values > `i8::MAX`.
+//
+// Scenario::Int:  RG0 [-5, -1], RG1 [-4, 0], RG2 [0, 4], RG3 [5, 9]
+// Scenario::UInt: RG0 [0, 4], RG1 [1, 5], RG2 [5, 9], RG3 [250, 254]
+#[tokio::test]
+async fn prune_int8_eq_negative() {
+    // -1 is in RG0 and RG1. Hashing the i8 byte 0xFF misses the INT32 hash.
+    prune_eq(Scenario::Int, "i8", -1, 2, 2, 2, 2).await;
+}
+
+#[tokio::test]
+async fn prune_int16_eq_negative() {
+    prune_eq(Scenario::Int, "i16", -1, 2, 2, 2, 2).await;
+}
+
+#[tokio::test]
+async fn prune_int8_eq_most_negative_in_file() {
+    prune_eq(Scenario::Int, "i8", -5, 1, 3, 1, 1).await;
+}
+
+#[tokio::test]
+async fn prune_int8_eq_zero() {
+    // 0_i8 is one zero byte; 0_i32 is four. RG1 and RG2 both contain 0.
+    prune_eq(Scenario::Int, "i8", 0, 2, 2, 2, 2).await;
+}
+
+#[tokio::test]
+async fn prune_uint8_eq_high_value() {
+    prune_eq(Scenario::UInt, "u8", 252, 1, 3, 1, 1).await;
+}
+
+#[tokio::test]
+async fn prune_uint8_eq_max_in_file() {
+    prune_eq(Scenario::UInt, "u8", 254, 1, 3, 1, 1).await;
+}
+
+#[tokio::test]
+async fn prune_uint16_eq_high_value() {
+    prune_eq(Scenario::UInt, "u16", 252, 1, 3, 1, 1).await;
+}
+
+async fn prune_eq(
+    scenario: Scenario,
+    column: &str,
+    value: i32,
+    matched_by_stats: usize,
+    pruned_by_stats: usize,
+    matched_by_bloom: usize,
+    expected_rows: usize,
+) {
+    RowGroupPruningTest::new()
+        .with_scenario(scenario)
+        .with_query(&format!("SELECT * FROM t where {column} = {value}"))
+        .with_expected_errors(Some(0))
+        .with_matched_by_stats(Some(matched_by_stats))
+        .with_pruned_by_stats(Some(pruned_by_stats))
+        .with_pruned_files(Some(0))
+        .with_matched_by_bloom_filter(Some(matched_by_bloom))
+        .with_pruned_by_bloom_filter(Some(0))
+        .with_expected_rows(expected_rows)
+        .test_row_group_prune()
+        .await;
+}
 
 #[tokio::test]
 async fn prune_int32_eq_large_in_list() {
