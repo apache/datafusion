@@ -67,7 +67,7 @@ pub fn from_table_scan(
 
     let projection = projection.map(|struct_items| MaskExpression {
         select: Some(StructSelect { struct_items }),
-        maintain_singular_struct: false,
+        maintain_singular_struct: true,
     });
 
     let table_schema = scan.source.schema().to_dfschema_ref()?;
