@@ -1439,6 +1439,17 @@ fn max_distinct_count(
                     }
                 }
             };
+            if result.get_value() == Some(&0) {
+                return result;
+            }
+            let is_floating = stats
+                .min_value
+                .get_value()
+                .is_some_and(|v| v.data_type().is_floating())
+                || stats
+                    .max_value
+                    .get_value()
+                    .is_some_and(|v| v.data_type().is_floating());
             // Cap the estimate using the number of possible values:
             if let (Some(min), Some(max)) =
                 (stats.min_value.get_value(), stats.max_value.get_value())
@@ -1448,19 +1459,25 @@ fn max_distinct_count(
             {
                 let range_dc = range_dc as usize;
                 // Note that the `unwrap` calls in the below statement are safe.
-                return if result == Precision::Absent
+                if result == Precision::Absent
                     || &range_dc < result.get_value().unwrap()
+                    || (is_floating && range_dc == 1)
                 {
-                    if stats.min_value.is_exact().unwrap()
+                    return if stats.min_value.is_exact().unwrap()
                         && stats.max_value.is_exact().unwrap()
                     {
                         Precision::Exact(range_dc)
                     } else {
                         Precision::Inexact(range_dc)
-                    }
-                } else {
-                    result
-                };
+                    };
+                }
+            }
+
+            // For floating-point columns without a distinct count, IEEE 754 interval
+            // cardinality is orders of magnitude larger than the row count, so falling
+            // back to non_null_count would treat the key as unique.
+            if is_floating {
+                return Precision::Absent;
             }
 
             result
@@ -6460,6 +6477,121 @@ mod tests {
                 }
             ),
             Inexact(10)
+        );
+    }
+
+    #[test]
+    fn test_max_distinct_count_floating_point_without_ndv() {
+        // Non-constant float range without distinct_count cannot be bounded by
+        // IEEE 754 interval cardinality and must not fall back to non_null_count.
+        assert_eq!(
+            max_distinct_count(
+                &Inexact(100_000),
+                &ColumnStatistics {
+                    distinct_count: Absent,
+                    min_value: Inexact(ScalarValue::Float64(Some(1.0))),
+                    max_value: Inexact(ScalarValue::Float64(Some(1000.0))),
+                    ..Default::default()
+                }
+            ),
+            Absent
+        );
+        assert_eq!(
+            max_distinct_count(
+                &Inexact(100),
+                &ColumnStatistics {
+                    distinct_count: Absent,
+                    min_value: Inexact(ScalarValue::Float32(Some(1.0))),
+                    max_value: Inexact(ScalarValue::Float32(Some(10.0))),
+                    ..Default::default()
+                }
+            ),
+            Absent
+        );
+
+        // Constant float range (min == max) has cardinality 1 even when num_rows is 1.
+        assert_eq!(
+            max_distinct_count(
+                &Exact(1),
+                &ColumnStatistics {
+                    distinct_count: Absent,
+                    min_value: Exact(ScalarValue::Float64(Some(5.0))),
+                    max_value: Exact(ScalarValue::Float64(Some(5.0))),
+                    ..Default::default()
+                }
+            ),
+            Exact(1)
+        );
+        assert_eq!(
+            max_distinct_count(
+                &Inexact(100),
+                &ColumnStatistics {
+                    distinct_count: Absent,
+                    min_value: Inexact(ScalarValue::Float64(Some(5.0))),
+                    max_value: Inexact(ScalarValue::Float64(Some(5.0))),
+                    ..Default::default()
+                }
+            ),
+            Inexact(1)
+        );
+
+        // Explicit distinct_count on a float column is still used.
+        assert_eq!(
+            max_distinct_count(
+                &Inexact(100_000),
+                &ColumnStatistics {
+                    distinct_count: Inexact(1000),
+                    min_value: Inexact(ScalarValue::Float64(Some(1.0))),
+                    max_value: Inexact(ScalarValue::Float64(Some(1000.0))),
+                    ..Default::default()
+                }
+            ),
+            Inexact(1000)
+        );
+    }
+
+    #[test]
+    fn test_inner_join_cardinality_floating_point_without_ndv() {
+        let dim_stats = Statistics {
+            num_rows: Inexact(100),
+            total_byte_size: Absent,
+            column_statistics: vec![ColumnStatistics {
+                distinct_count: Absent,
+                min_value: Inexact(ScalarValue::Float64(Some(1.0))),
+                max_value: Inexact(ScalarValue::Float64(Some(1000.0))),
+                ..Default::default()
+            }],
+        };
+        let fact_stats = Statistics {
+            num_rows: Inexact(100_000),
+            total_byte_size: Absent,
+            column_statistics: vec![ColumnStatistics {
+                distinct_count: Absent,
+                min_value: Inexact(ScalarValue::Float64(Some(1.0))),
+                max_value: Inexact(ScalarValue::Float64(Some(1000.0))),
+                ..Default::default()
+            }],
+        };
+        // Overlapping float ranges without NDV must not assume the larger side is unique.
+        assert_eq!(
+            estimate_inner_join_cardinality(&dim_stats, &fact_stats),
+            None
+        );
+
+        // Disjoint float ranges still produce 0.
+        let disjoint_right = Statistics {
+            num_rows: Inexact(100_000),
+            total_byte_size: Absent,
+            column_statistics: vec![ColumnStatistics {
+                distinct_count: Absent,
+                min_value: Inexact(ScalarValue::Float64(Some(2000.0))),
+                max_value: Inexact(ScalarValue::Float64(Some(3000.0))),
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            estimate_inner_join_cardinality(&dim_stats, &disjoint_right),
+            Some(Inexact(0))
         );
     }
 }
