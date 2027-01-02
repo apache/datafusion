@@ -936,7 +936,7 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             dictionary_enabled_opt: value.dictionary_enabled.map(protobuf::parquet_options::DictionaryEnabledOpt::DictionaryEnabled),
             dictionary_page_size_limit: value.dictionary_page_size_limit as u64,
             statistics_enabled_opt: value.statistics_enabled.map(|v| protobuf::parquet_options::StatisticsEnabledOpt::StatisticsEnabled(v.to_string())),
-            max_row_group_size: value.max_row_group_size as u64,
+            max_row_group_size: value.max_row_group_size.get() as u64,
             max_in_list_size: value.max_in_list_size as u64,
             row_group_range_assignment: value.row_group_range_assignment.to_string(),
             created_by: value.created_by.clone(),

@@ -1269,7 +1269,11 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
                     protobuf::parquet_options::StatisticsEnabledOpt::StatisticsEnabled(v) => v.parse(),
                 })
                 .transpose()?,
-            max_row_group_size: to_usize(value.max_row_group_size, "max_row_group_size")?,
+            // 0 means unset in proto3
+            max_row_group_size: match value.max_row_group_size {
+                0 => ParquetOptions::default().max_row_group_size,
+                n => ConfigNonZeroUsize::try_new(to_usize(n, "max_row_group_size")?)?,
+            },
             max_in_list_size: to_usize(value.max_in_list_size, "max_in_list_size")?,
             row_group_range_assignment: RowGroupRangeAssignment::from_proto_str(
                 &value.row_group_range_assignment,
@@ -1714,6 +1718,20 @@ mod tests {
             err.strip_backtrace(),
             "Invalid or Unsupported Configuration: max_row_group_bytes must be greater than 0"
         );
+    }
+
+    #[test]
+    fn parquet_options_max_row_group_size_zero_is_default() {
+        let mut proto = crate::protobuf_common::ParquetOptions {
+            writer_version: "1.0".to_string(),
+            ..Default::default()
+        };
+        let opts = ParquetOptions::try_from(&proto).unwrap();
+        assert_eq!(opts.max_row_group_size.get(), 1024 * 1024);
+
+        proto.max_row_group_size = 555;
+        let opts = ParquetOptions::try_from(&proto).unwrap();
+        assert_eq!(opts.max_row_group_size.get(), 555);
     }
 
     fn parquet_options_proto_round_trip(opts: ParquetOptions) -> ParquetOptions {

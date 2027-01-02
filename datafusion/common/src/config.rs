@@ -1492,8 +1492,8 @@ config_namespace! {
         /// rows). Writing larger row groups requires more memory to write, but
         /// can get better compression and be faster to read. When
         /// `max_row_group_bytes` is also set, the writer flushes a row group when
-        /// either limit is reached, whichever comes first.
-        pub max_row_group_size: usize, default =  1024 * 1024
+        /// either limit is reached, whichever comes first. Must be greater than 0.
+        pub max_row_group_size: ConfigNonZeroUsize, default = non_zero_usize_default(1024 * 1024)
 
         /// (writing) Target maximum size of each row group in bytes. When set,
         /// the writer flushes whenever either this limit or `max_row_group_size`
