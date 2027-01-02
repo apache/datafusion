@@ -8,8 +8,8 @@ use super::{
 };
 use crate::ExecutionPlan;
 use crate::metrics::ExecutionPlanMetricsSet;
-use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
+use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use crate::test::TestMemoryExec;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
@@ -483,24 +483,25 @@ async fn check_chunked_string_view_workspace(during_spill: bool) -> Result<()> {
     let rows = 4096;
     let batch_size = 1024;
     let batch_count = if during_spill { 3 } else { 2 };
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "key",
-        DataType::Utf8View,
-        false,
-    )]));
+    // The strings are a payload, as sorting copies a `Utf8View` key out of the
+    // buffers that every chunk retains
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8View, false),
+    ]));
     let batches = (0..batch_count)
         .map(|batch_id| {
-            let values: ArrayRef =
-                Arc::new(StringViewArray::from_iter_values((0..rows).rev().map(
-                    |i| format!("row-{:08}-{}", batch_id * rows + i, "x".repeat(87)),
-                )));
-            RecordBatch::try_new(Arc::clone(&schema), vec![values])
+            let ids = (0..rows).rev().map(|i| batch_id * rows + i);
+            let keys: ArrayRef =
+                Arc::new(Int64Array::from_iter_values(ids.clone().map(|i| i as i64)));
+            let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                ids.map(|i| format!("row-{i:08}-{}", "x".repeat(87))),
+            ));
+            RecordBatch::try_new(Arc::clone(&schema), vec![keys, values])
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
-        "key", 0,
-    )))]
-    .into();
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))].into();
     let input_bytes = batches[..2]
         .iter()
         .map(get_reserved_bytes_for_record_batch)
@@ -571,16 +572,15 @@ async fn test_chunked_string_view_spill_can_use_workspace() -> Result<()> {
 /// the cursors take nothing more, since the key column is part of each batch.
 async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     let batch_size = 1024;
+    let keys: ArrayRef = Arc::new(Int64Array::from_iter_values((0..4096).rev()));
     let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
         (0..4096)
             .rev()
             .map(|i| format!("row-{i:08}-{}", "x".repeat(87))),
     ));
-    let batch = RecordBatch::try_from_iter([("key", values)])?;
-    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
-        "key", 0,
-    )))]
-    .into();
+    let batch = RecordBatch::try_from_iter([("k", keys), ("v", values)])?;
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))].into();
     let input_bytes = get_reserved_bytes_for_record_batch(&batch)?;
     let sorted_batches = sort_batch_chunked(&batch, &ordering, batch_size)?;
     // Each StringView output chunk retains the shared string buffers.
@@ -791,6 +791,29 @@ async fn check_sort_merge_keeps_run_batches_reserved() -> Result<()> {
         Ok(vec![("a", a.slice(start, len)), ("b", b.slice(start, len))])
     })
     .await?;
+    // The merge compares a single `Utf8View` key where its views point, and
+    // sorting puts each run's strings in row order
+    let by_a: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();
+    check_merge_keeps_run_batches_reserved(&by_a, |run| {
+        let a = StringViewArray::from_iter_values(
+            (0..rows).map(|i| format!("{:040}", (i * 7) % rows * 4 + run)),
+        );
+        Ok(vec![("a", Arc::new(a) as ArrayRef)])
+    })
+    .await?;
+    // Views into the values of a dictionary, as a dictionary-encoded Parquet
+    // column produces, share their bytes, which sorting leaves in place
+    let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..64).map(|v| format!("{v:040}")),
+    ));
+    check_merge_keeps_run_batches_reserved(&by_a, |run| {
+        let keys =
+            Int32Array::from_iter_values((0..rows).map(|i| ((i * 7 + run) % 64) as i32));
+        let views = DictionaryArray::try_new(keys, Arc::clone(&values))?;
+        Ok(vec![("a", cast(&views, &DataType::Utf8View)?)])
+    })
+    .await?;
     // The merge reserves the computed key of each run's current batch, and the
     // runs hand over room for it only with their first batch
     let cast_a = Arc::new(CastExpr::new(
@@ -873,8 +896,8 @@ async fn test_large_run_borrows_what_earlier_runs_hand_over() -> Result<()> {
     Ok(())
 }
 
-/// Sorts 4 runs of 4 batches each of `columns(run)` on the unique keys
-/// `ordering`, and checks that the merge keeps every sorted batch reserved and
+/// Sorts 4 runs of 4 batches each of `columns(run)` on `ordering`, whose keys
+/// are unique unless they are the only column, and checks that the merge keeps every sorted batch reserved and
 /// needs no memory from the pool, see [`AdjustablePool::take_freed`].
 async fn check_merge_keeps_run_batches_reserved(
     ordering: &LexOrdering,
@@ -887,7 +910,8 @@ async fn check_merge_keeps_run_batches_reserved(
     let mut sorted_bytes = 0;
     for batch in &batches {
         for sorted in sort_batch_chunked(batch, ordering, batch_size)? {
-            sorted_bytes += get_record_batch_memory_size(&sorted);
+            // Sorting copies a `Utf8View` key into row order
+            sorted_bytes += get_record_batch_memory_size(&gc_view_arrays(&sorted)?);
         }
     }
     let pool = AdjustablePool::new(4 * sorted_bytes);
@@ -1597,21 +1621,19 @@ async fn test_single_batch_spill_returns_live_workspace_loan_on_drop() -> Result
     let options = ExecutionOptions::default();
     let rows = 4096;
     let batch_size = 1024;
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "key",
-        DataType::Utf8View,
-        false,
-    )]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8View, false),
+    ]));
+    let keys: ArrayRef = Arc::new(Int64Array::from_iter_values((0..rows).rev()));
     let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
         (0..rows)
             .rev()
             .map(|i| format!("row-{i:08}-{}", "x".repeat(87))),
     ));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
-    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
-        "key", 0,
-    )))]
-    .into();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![keys, values])?;
+    let ordering: LexOrdering =
+        [PhysicalSortExpr::new_default(Arc::new(Column::new("k", 0)))].into();
     let input_bytes = get_reserved_bytes_for_record_batch(&batch)?;
     let expected = sort_batch_chunked(&batch, &ordering, batch_size)?;
     let sorted_bytes = expected

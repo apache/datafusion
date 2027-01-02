@@ -494,8 +494,16 @@ impl<T: ByteArrayType> CursorArray for GenericByteArray<T> {
 
 impl CursorArray for StringViewArray {
     type Values = StringViewArray;
+    /// Shares the array, since a copy would hold memory that nothing reserves.
+    /// Sorted runs put the values of their key in row order instead, see
+    /// `ExternalSorter::sort_run`. Without values longer than 12 bytes, `gc`
+    /// drops the data buffers without copying, so the views compare inline.
     fn values(&self) -> Self {
-        self.gc()
+        if self.data_buffers().is_empty() || self.total_buffer_bytes_used() > 0 {
+            self.clone()
+        } else {
+            self.gc()
+        }
     }
 }
 
@@ -1019,5 +1027,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `Utf8View` cursors share the key's buffers. Without values longer than
+    /// 12 bytes they drop the data buffers, so the views compare inline.
+    #[test]
+    fn test_string_view_values_share_buffers() {
+        let array =
+            StringViewArray::from_iter_values(["short", "longer than twelve bytes"]);
+        let values = CursorArray::values(&array);
+        assert_eq!(values.views().as_ptr(), array.views().as_ptr());
+        assert_eq!(
+            values.data_buffers()[0].as_ptr(),
+            array.data_buffers()[0].as_ptr()
+        );
+        let inline = array.slice(0, 1);
+        let values = CursorArray::values(&inline);
+        assert_eq!(values.views().as_ptr(), inline.views().as_ptr());
+        assert!(values.data_buffers().is_empty());
     }
 }
