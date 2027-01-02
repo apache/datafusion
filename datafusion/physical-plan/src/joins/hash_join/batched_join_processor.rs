@@ -30,6 +30,7 @@ use crate::joins::utils::{
 };
 
 /// Join semantics and output settings for one probe partition.
+#[derive(Clone)]
 pub(super) struct BatchedJoinProcessorConfig {
     /// Join type, which determines whether to keep unmatched build or probe rows.
     pub(super) kind: RegularJoinKind,

@@ -16,6 +16,11 @@
 //! 3. [`JoinIndexMap`]: the build-side index. It resolves probe-side rows to equal
 //!    build-side row sets.
 //!
+//! With `enable_hash_join_spilling`, [`SpillingHashJoinStream`] runs these layers. If
+//! the build side does not fit in memory, it splits both sides into spill files and
+//! runs the layers once for each pair of files.
+//!
+//! [`SpillingHashJoinStream`]: spilling_join::SpillingHashJoinStream
 //! [`RegularHashJoinStream::into_stream`]: regular_join::RegularHashJoinStream::into_stream
 //! [`BatchedJoinProcessor`]: batched_join_processor::BatchedJoinProcessor
 //! [`JoinIndexMap`]: crate::joins::join_index::JoinIndexMap
@@ -39,4 +44,5 @@ mod partitioned_hash_eval;
 mod probe_cursor;
 mod regular_join;
 mod shared_bounds;
+mod spilling_join;
 mod stream;

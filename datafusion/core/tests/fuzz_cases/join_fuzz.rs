@@ -1132,7 +1132,13 @@ impl JoinFuzzTestCase {
             let task_ctx = ctx.task_ctx();
 
             let hj = self.hash_join();
-            let hj_collected = collect(hj, task_ctx.clone()).await.unwrap();
+            let hj_collected = collect(Arc::clone(&hj) as _, task_ctx.clone())
+                .await
+                .unwrap();
+            if enable_migration_hash_join {
+                self.assert_spilled_join_matches(&hj, &hj_collected, *batch_size)
+                    .await;
+            }
 
             let smj = self.sort_merge_join();
             let smj_collected = collect(smj, task_ctx.clone()).await.unwrap();
@@ -1279,6 +1285,56 @@ impl JoinFuzzTestCase {
                     }
                 }
             }
+        }
+    }
+
+    /// Runs the hash join again with half the memory `in_memory` used for its build
+    /// side, so that it has to spill, and checks that the result is `expected`.
+    async fn assert_spilled_join_matches(
+        &self,
+        in_memory: &HashJoinExec,
+        expected: &[RecordBatch],
+        batch_size: usize,
+    ) {
+        // Other join types do not spill. In tiny batches, the padding of the buffers
+        // takes more memory than the rows, so splitting does not help.
+        if !matches!(
+            self.join_type,
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+        ) || batch_size < 49
+        {
+            return;
+        }
+        let build_mem_used = in_memory
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .unwrap()
+            .as_usize();
+        let mut config = SessionConfig::new().with_batch_size(batch_size);
+        config.options_mut().execution.enable_hash_join_spilling = true;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(build_mem_used / 2, 1.0)
+            .build_arc()
+            .unwrap();
+        let task_ctx = SessionContext::new_with_config_rt(config, runtime).task_ctx();
+
+        let join = self.hash_join();
+        let actual = collect(Arc::clone(&join) as _, task_ctx).await.unwrap();
+        assert!(join.metrics().unwrap().spill_count().unwrap() > 0);
+
+        let sorted_rows = |batches: &[RecordBatch]| {
+            let rows = pretty_format_batches(batches).unwrap().to_string();
+            rows.lines().map(String::from).sorted().collect_vec()
+        };
+        if expected.iter().any(|batch| batch.num_rows() > 0) {
+            assert_eq!(
+                sorted_rows(&actual),
+                sorted_rows(expected),
+                "batch_size: {batch_size}"
+            );
+        } else {
+            assert!(actual.iter().all(|batch| batch.num_rows() == 0));
         }
     }
 
