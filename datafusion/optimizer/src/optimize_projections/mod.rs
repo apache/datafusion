@@ -954,13 +954,12 @@ fn rewrite_projection_given_requirements(
 fn read_fields_unchanged(old: &DFSchema, new: &DFSchema, read_indices: &[usize]) -> bool {
     if new.fields().len() == old.fields().len() {
         read_indices.iter().all(|&i| old.field(i) == new.field(i))
-    } else if new.fields().len() == read_indices.len() {
-        read_indices
-            .iter()
-            .enumerate()
-            .all(|(j, &i)| old.field(i) == new.field(j))
     } else {
-        false
+        new.fields().len() == read_indices.len()
+            && read_indices
+                .iter()
+                .enumerate()
+                .all(|(j, &i)| old.field(i) == new.field(j))
     }
 }
 

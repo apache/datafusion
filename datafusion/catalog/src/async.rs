@@ -197,7 +197,7 @@ pub trait AsyncSchemaProvider: Send + Sync {
         for reference in references {
             let ref_catalog_name = reference
                 .catalog()
-                .unwrap_or(&config.options().catalog.default_catalog);
+                .unwrap_or_else(|| &config.options().catalog.default_catalog);
 
             // Maybe this is a reference to some other catalog provided in another way
             if ref_catalog_name != catalog_name {
@@ -206,7 +206,7 @@ pub trait AsyncSchemaProvider: Send + Sync {
 
             let ref_schema_name = reference
                 .schema()
-                .unwrap_or(&config.options().catalog.default_schema);
+                .unwrap_or_else(|| &config.options().catalog.default_schema);
 
             if ref_schema_name != schema_name {
                 continue;
@@ -262,7 +262,7 @@ pub trait AsyncCatalogProvider: Send + Sync {
         for reference in references {
             let ref_catalog_name = reference
                 .catalog()
-                .unwrap_or(&config.options().catalog.default_catalog);
+                .unwrap_or_else(|| &config.options().catalog.default_catalog);
 
             // Maybe this is a reference to some other catalog provided in another way
             if ref_catalog_name != catalog_name {
@@ -271,7 +271,7 @@ pub trait AsyncCatalogProvider: Send + Sync {
 
             let schema_name = reference
                 .schema()
-                .unwrap_or(&config.options().catalog.default_schema);
+                .unwrap_or_else(|| &config.options().catalog.default_schema);
 
             let schema = if let Some(schema) = cached_schemas.get_mut(schema_name) {
                 schema
@@ -334,7 +334,7 @@ pub trait AsyncCatalogProviderList: Send + Sync {
         for reference in references {
             let catalog_name = reference
                 .catalog()
-                .unwrap_or(&config.options().catalog.default_catalog);
+                .unwrap_or_else(|| &config.options().catalog.default_catalog);
 
             // We will do three lookups here, one for the catalog, one for the schema, and one for the table
             // We cache the result (both found results and not-found results) to speed up future lookups
@@ -360,7 +360,7 @@ pub trait AsyncCatalogProviderList: Send + Sync {
 
             let schema_name = reference
                 .schema()
-                .unwrap_or(&config.options().catalog.default_schema);
+                .unwrap_or_else(|| &config.options().catalog.default_schema);
 
             let schema = if let Some(schema) = catalog.cached_schemas.get_mut(schema_name)
             {
