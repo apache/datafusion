@@ -1,0 +1,12 @@
+subgroup shapes
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q13_semi_l_only_and
+DATASET=clustered
+
+run
+-- EXISTS with a predicate on l alone next to the correlation. Decorrelation moves `l.p =
+-- 0` into the join filter.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE l.p = 0 AND l.a < r.b_half);

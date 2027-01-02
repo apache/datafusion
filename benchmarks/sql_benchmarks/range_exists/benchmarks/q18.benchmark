@@ -1,0 +1,19 @@
+subgroup semi
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q18_semi_all_filtered_r
+DATASET=clustered
+
+run
+-- As q05, but r is filtered first. `r.c >= 0` holds for every row, so the result is
+-- q05's, but max(b_all) can no longer come from statistics and has to be aggregated.
+-- Every non-NULL a still matches, so the piecewise merge join can stop reading r early.
+-- An aggregate over r can stop early too, once its dynamic filter holds the max. q20 is
+-- the case where it cannot.
+-- At the default sizes r is one batch, so stopping early saves nothing. To measure it,
+-- enable the piecewise merge join and run with --l-rows 1000 --r-rows 1000000
+-- (RE_L_ROWS=1000 RE_R_ROWS=1000000). The checked-in result holds for the defaults
+-- only, so skip --result-mode validate.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE EXISTS (SELECT 1 FROM r WHERE r.c >= 0 AND l.a < r.b_all);
