@@ -874,6 +874,21 @@ Any other extension is an error unless it implements `FileExtension::try_to_prot
 
 See [#28615](https://github.com/apache/datafusion/issues/28615) for details.
 
+### `ListingSchemaProvider` keeps dots in table names
+
+Tables discovered through `datafusion.catalog.location` are now named after the
+file without its last extension, instead of up to the first dot ([#17880]). Quote
+the full name of a file that has more than one dot, such as `sales.2024.parquet`:
+
+```sql
+-- Before
+SELECT * FROM default.sales;
+-- After
+SELECT * FROM default."sales.2024";
+```
+
+[#17880]: https://github.com/apache/datafusion/issues/17880
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:
