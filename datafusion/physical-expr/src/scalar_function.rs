@@ -368,6 +368,26 @@ impl PhysicalExpr for ScalarFunctionExpr {
         self.fun.short_circuits()
     }
 
+    fn is_fallible_node(&self, schema: &Schema) -> bool {
+        let Ok(arg_fields) = self
+            .args
+            .iter()
+            .map(|e| e.return_field(schema))
+            .collect::<Result<Vec<_>>>()
+        else {
+            return true;
+        };
+        let scalar_arguments = self
+            .args
+            .iter()
+            .map(|e| e.downcast_ref::<Literal>().map(|literal| literal.value()))
+            .collect::<Vec<_>>();
+        self.fun.is_fallible(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &scalar_arguments,
+        })
+    }
+
     fn placement(&self) -> ExpressionPlacement {
         let arg_placements: Vec<_> =
             self.args.iter().map(|arg| arg.placement()).collect();

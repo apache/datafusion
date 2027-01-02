@@ -102,6 +102,10 @@ impl PhysicalExpr for NotExpr {
         children[0].not()
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn propagate_constraints(
         &self,
         interval: &Interval,

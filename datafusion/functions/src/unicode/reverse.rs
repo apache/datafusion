@@ -68,6 +68,10 @@ impl ScalarUDFImpl for ReverseFunc {
         "reverse"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

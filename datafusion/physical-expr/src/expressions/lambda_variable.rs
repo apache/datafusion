@@ -139,6 +139,10 @@ impl PhysicalExpr for LambdaVariable {
         vec![]
     }
 
+    fn is_fallible_node(&self, _schema: &Schema) -> bool {
+        false
+    }
+
     fn with_new_children(
         self: Arc<Self>,
         _children: Vec<Arc<dyn PhysicalExpr>>,

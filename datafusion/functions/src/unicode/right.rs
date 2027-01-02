@@ -52,6 +52,10 @@ impl ScalarUDFImpl for RightFunc {
         "right"
     }
 
+    fn is_fallible(&self, _args: datafusion_expr::ReturnFieldArgs) -> bool {
+        false
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

@@ -54,6 +54,43 @@ impl CastPredicatePreimage {
     }
 }
 
+/// Returns true if casting any value of `from` to `to` cannot fail at runtime.
+///
+/// This covers identity casts, `Null` to any type, lossless integer and
+/// floating-point widenings, integer-to-float conversions, string/binary
+/// widenings, and unwrapping `Dictionary` values into an infallible target.
+pub fn is_infallible_cast(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    if from == to || is_lossless_decimal_cast(from, to) {
+        return true;
+    }
+    match (from, to) {
+        (Null, _) => true,
+        (Dictionary(_, value_type), target) => is_infallible_cast(value_type, target),
+        (Int8, Int16 | Int32 | Int64)
+        | (Int16, Int32 | Int64)
+        | (Int32, Int64)
+        | (UInt8, UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64)
+        | (UInt16, UInt32 | UInt64 | Int32 | Int64)
+        | (UInt32, UInt64 | Int64)
+        | (
+            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
+            Float32 | Float64,
+        )
+        | (Float16, Float32 | Float64)
+        | (Float32, Float64)
+        | (Int32, Date32)
+        | (Date32, Int32)
+        | (Int64, Date64)
+        | (Date64, Int64)
+        | (Utf8, LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView)
+        | (LargeUtf8, LargeBinary | BinaryView)
+        | (Utf8View, LargeBinary | BinaryView)
+        | (Binary, LargeBinary | BinaryView) => true,
+        _ => false,
+    }
+}
+
 /// Convert a literal [`ScalarValue`] to `target_type`, preserving the exact value.
 ///
 /// Returns `None` if the value cannot be represented in `target_type`
@@ -3693,6 +3730,40 @@ mod tests {
                 expected,
                 "{from} -> {into}"
             );
+        }
+    }
+
+    #[test]
+    fn test_is_infallible_cast() {
+        use DataType::*;
+        for (from, to, expected) in [
+            (Int32, Int32, true),
+            (Null, Int32, true),
+            (Null, Utf8, true),
+            (Int8, Int64, true),
+            (Int32, Int64, true),
+            (Int64, Int32, false),
+            (Int32, UInt32, false),
+            (UInt8, Int16, true),
+            (UInt32, Int64, true),
+            (UInt64, Int64, false),
+            (Int64, Float64, true),
+            (Float32, Float64, true),
+            (Float64, Float32, false),
+            (Utf8, Utf8View, true),
+            (Utf8, LargeUtf8, true),
+            (LargeUtf8, Utf8, false),
+            (Utf8, Int32, false),
+            (Binary, Utf8, false),
+            (Utf8, Binary, true),
+            (Dictionary(Box::new(Int32), Box::new(Utf8)), Utf8View, true),
+            (Dictionary(Box::new(Int32), Box::new(Utf8)), Int32, false),
+            (Int32, Date32, true),
+            (Date32, Int32, true),
+            (Int64, Date64, true),
+            (Date64, Int64, true),
+        ] {
+            assert_eq!(is_infallible_cast(&from, &to), expected, "{from} -> {to}");
         }
     }
 }
