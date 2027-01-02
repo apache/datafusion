@@ -30,7 +30,9 @@ use std::task::ready;
 use std::{sync::Arc, task::Poll};
 
 use crate::handle_state;
-use crate::joins::piecewise_merge_join::exec::{BufferedSide, BufferedSideReadyState};
+use crate::joins::piecewise_merge_join::exec::{
+    BufferedSide, BufferedSideReadyState, JoinProjection,
+};
 use crate::joins::piecewise_merge_join::utils::{
     first_match, is_match, matches_on_equal, need_produce_result_in_final, non_null_range,
 };
@@ -95,8 +97,11 @@ pub(super) struct ClassicPWMJStream {
     pub operator: Operator,
     // Streamed batch
     pub streamed: SendableRecordBatchStream,
-    // Streamed schema
+    // Streamed schema, narrowed to the projection's streamed columns when there is one
     streamed_schema: SchemaRef,
+    // The embedded projection; each streamed batch is narrowed to its streamed columns
+    // once its join key has been evaluated
+    projection: Option<Arc<JoinProjection>>,
     // Buffered side data
     buffered_side: BufferedSide,
     // Tracks the state of the `PiecewiseMergeJoin`
@@ -140,24 +145,30 @@ impl ClassicPWMJStream {
         join_type: JoinType,
         operator: Operator,
         streamed: SendableRecordBatchStream,
+        projection: Option<Arc<JoinProjection>>,
         buffered_side: BufferedSide,
         state: PiecewiseMergeJoinStreamState,
         sort_option: SortOptions,
         join_metrics: BuildProbeJoinMetrics,
         batch_size: usize,
     ) -> Self {
+        let streamed_schema = match &projection {
+            Some(projection) => Arc::clone(&projection.streamed_schema),
+            None => streamed.schema(),
+        };
         Self {
             schema: Arc::clone(&schema),
             on_streamed,
             join_type,
             operator,
-            streamed_schema: streamed.schema(),
+            streamed_schema,
+            projection: projection.clone(),
             streamed,
             buffered_side,
             state,
             sort_option,
             join_metrics,
-            batch_process_state: BatchProcessState::new(schema, batch_size),
+            batch_process_state: BatchProcessState::new(schema, projection, batch_size),
             buffered_extreme: None,
         }
     }
@@ -246,6 +257,10 @@ impl ClassicPWMJStream {
                     .on_streamed
                     .evaluate(&batch)?
                     .into_array(batch.num_rows())?;
+                let batch = match &self.projection {
+                    Some(projection) => batch.project(&projection.streamed_columns)?,
+                    None => batch,
+                };
 
                 self.join_metrics.input_batches.add(1);
                 self.join_metrics.input_rows.add(batch.num_rows());
@@ -424,9 +439,13 @@ struct BatchProcessState {
 }
 
 impl BatchProcessState {
-    pub(crate) fn new(schema: Arc<Schema>, batch_size: usize) -> Self {
+    pub(crate) fn new(
+        schema: Arc<Schema>,
+        projection: Option<Arc<JoinProjection>>,
+        batch_size: usize,
+    ) -> Self {
         Self {
-            output_batches: OutputBuffer::new(schema, batch_size),
+            output_batches: OutputBuffer::new(schema, projection, batch_size),
             start_buffer_idx: 0,
             start_stream_idx: 0,
             continue_process: true,
@@ -447,6 +466,9 @@ impl BatchProcessState {
 /// over all its runs and gathers each streamed column once.
 struct OutputBuffer {
     schema: SchemaRef,
+    // Its `reorder` maps the buffered-then-streamed columns a batch is built from onto
+    // `schema`; with no projection, or no `reorder`, they are already in its order
+    projection: Option<Arc<JoinProjection>>,
     batch_size: usize,
     // The buffered batch's columns, set once the buffered side is ready. Held as
     // `ArrayData` so a flush doesn't convert them again.
@@ -459,9 +481,14 @@ struct OutputBuffer {
 }
 
 impl OutputBuffer {
-    fn new(schema: SchemaRef, batch_size: usize) -> Self {
+    fn new(
+        schema: SchemaRef,
+        projection: Option<Arc<JoinProjection>>,
+        batch_size: usize,
+    ) -> Self {
         Self {
             schema,
+            projection,
             batch_size,
             buffered_columns: vec![],
             buffered_runs: Vec::with_capacity(batch_size),
@@ -596,6 +623,11 @@ impl OutputBuffer {
     }
 
     fn push_columns(&mut self, columns: Vec<ArrayRef>, num_rows: usize) -> Result<()> {
+        let reorder = self.projection.as_ref().and_then(|p| p.reorder.as_ref());
+        let columns = match reorder {
+            Some(reorder) => reorder.iter().map(|&i| Arc::clone(&columns[i])).collect(),
+            None => columns,
+        };
         let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
         self.completed.push_back(RecordBatch::try_new_with_options(
             Arc::clone(&self.schema),
@@ -877,7 +909,8 @@ fn split_off_never_matching(
 mod tests {
     use super::*;
     use crate::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, common,
+        ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
+        PlanProperties, ReplaceChildrenOptions, common,
         joins::PiecewiseMergeJoinExec,
         metrics::MetricsSet,
         stream::RecordBatchStreamAdapter,
@@ -1025,6 +1058,45 @@ mod tests {
         let batches = common::collect(stream).await?;
         let metrics = join.metrics().expect("metrics should be available");
         Ok((columns, batches, metrics))
+    }
+
+    #[test]
+    fn projection_composes_and_survives_recompute() -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![1, 2, 3]),
+            ("b1", &vec![5, 3, 1]),
+            ("c1", &vec![7, 8, 9]),
+        );
+        let right = build_table(
+            ("a2", &vec![10, 20, 30]),
+            ("b2", &vec![2, 4, 0]),
+            ("c2", &vec![70, 80, 90]),
+        );
+        let on = (
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        );
+        // Two calls compose: `[c2, b1]` of `[a1, b1, c1, a2, b2, c2]` via `[b1, c1, c2]`.
+        let join = join(left, right, on, Operator::Lt, JoinType::Full)?
+            .with_projection(Some(vec![1, 2, 5]))?
+            .with_projection(Some(vec![2, 0]))?;
+
+        // `Recompute` rebuilds through `try_new`, which alone would drop the projection.
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+        let children = join.children().into_iter().cloned().collect();
+        let rebuilt = join.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        let rebuilt_join = rebuilt
+            .downcast_ref::<PiecewiseMergeJoinExec>()
+            .expect("still a PiecewiseMergeJoinExec");
+        assert_eq!(
+            rebuilt_join.projection().map(|p| p.to_vec()),
+            Some(vec![5, 1])
+        );
+        assert_eq!(columns(&rebuilt.schema()), ["c2", "b1"]);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1315,6 +1387,172 @@ mod tests {
             reported < 3 * buffered_size,
             "output batches report {reported} bytes for a {buffered_size}-byte buffered side"
         );
+        Ok(())
+    }
+
+    /// Buffered batches that share one dictionary, as the batches of a Parquet row group
+    /// do, hold it once, and the reservation charges it once. The pool fits the inputs
+    /// with the dictionary counted once plus the concatenation estimate, but not with it
+    /// counted once per input batch. Once built, the reservation and `build_mem_used` come
+    /// down to the projected batch and its keys: the dropped `x` column is not held.
+    #[tokio::test]
+    async fn buffered_reservation_with_shared_dictionary() -> Result<()> {
+        use arrow::array::{DictionaryArray, Int64Array};
+        use arrow::compute::concat;
+        use arrow::datatypes::Int32Type;
+        use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let (num_batches, rows) = (4, 1000);
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..20_000).map(|i| format!("dictionary-value-{i:024}")),
+        ));
+        let dictionary_size = RecordBatchMemoryCounter::new().count_array(&values);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("x", DataType::Int64, false),
+        ]));
+        let left_batches = (0..num_batches)
+            .map(|b| {
+                let keys: Vec<i32> = (b * rows..(b + 1) * rows).collect();
+                let d = DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(keys.clone()),
+                    Arc::clone(&values),
+                )?;
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(keys.clone())),
+                        Arc::new(d),
+                        Arc::new(Int64Array::from_iter_values(
+                            keys.iter().map(|&k| k as i64),
+                        )),
+                    ],
+                )
+                .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // What the join holds once built: the kept `d` column and the `k` key array.
+        let mut counter = RecordBatchMemoryCounter::new();
+        let column = |i: usize| {
+            concat(
+                &left_batches
+                    .iter()
+                    .map(|b| b.column(i).as_ref())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let held = counter.count_array(column(1)?.as_ref())
+            + counter.count_array(column(0)?.as_ref());
+
+        let left =
+            TestMemoryExec::try_new_exec(&[left_batches], Arc::clone(&schema), None)?;
+        let right =
+            build_table(("a2", &vec![10]), ("b1", &vec![2000]), ("c2", &vec![70]));
+        let on = (
+            Arc::new(Column::new_with_schema("k", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        );
+        // Keep `d` and `a2`; `k` and `x` are dropped.
+        let join = join(left, right, on, Operator::Gt, JoinType::Inner)?
+            .with_projection(Some(vec![1, 3]))?;
+
+        // The inputs, then the copy estimate, which charges the dictionary per batch: with
+        // the dictionary counted once that is `num_batches + 1` dictionaries, with it
+        // counted per batch `2 * num_batches`.
+        let pool = Arc::new(GreedyMemoryPool::new(dictionary_size * 13 / 2));
+        let task_ctx = Arc::new(
+            TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&pool) as _)
+                    .build()?,
+            )),
+        );
+        let mut stream = join.execute(0, task_ctx)?;
+        let mut num_rows = 0;
+        let mut reserved_while_held = None;
+        while let Some(batch) = stream.try_next().await? {
+            num_rows += batch.num_rows();
+            reserved_while_held.get_or_insert_with(|| pool.reserved());
+        }
+
+        assert_eq!(num_rows, 1999);
+        assert_eq!(reserved_while_held, Some(held));
+        let build_mem_used = join
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .expect("build_mem_used metric")
+            .as_usize();
+        assert_eq!(build_mem_used, held);
+        Ok(())
+    }
+
+    /// Buffered batches that share their view buffers, like the output of another join,
+    /// are concatenated into a batch that lists each buffer once. The output columns are
+    /// copied from that batch and list its buffers, so they show what the concat kept.
+    #[tokio::test]
+    async fn buffered_side_lists_shared_view_buffers_once() -> Result<()> {
+        // Two arrays with distinct buffers, cut into slices and interleaved: A0, B0, A1, ...
+        let sources: Vec<StringViewArray> = (0..2)
+            .map(|s| {
+                (0..1000)
+                    .map(|i| Some(format!("a long string view value {s}-{i}")))
+                    .collect()
+            })
+            .collect();
+        let distinct_buffers: usize =
+            sources.iter().map(|a| a.data_buffers().len()).sum();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let left_batches = (0..10)
+            .flat_map(|i| sources.iter().map(move |source| source.slice(i * 100, 100)))
+            .enumerate()
+            .map(|(b, v)| {
+                let start = (b * 100) as i32;
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(start..start + 100)),
+                        Arc::new(v),
+                    ],
+                )
+                .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let listed: usize = left_batches
+            .iter()
+            .map(|b| b.column(1).as_string_view().data_buffers().len())
+            .sum();
+        assert_eq!(listed, 10 * distinct_buffers);
+
+        let left =
+            TestMemoryExec::try_new_exec(&[left_batches], Arc::clone(&schema), None)?;
+        let right = build_table(("a2", &vec![10]), ("b1", &vec![-1]), ("c2", &vec![70]));
+        let on = (
+            Arc::new(Column::new_with_schema("k", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        );
+        let (_, batches, _) =
+            join_collect(left, right, on, Operator::Gt, JoinType::Inner).await?;
+
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            2000
+        );
+        for batch in &batches {
+            let v = batch.column(1).as_string_view();
+            assert_eq!(v.data_buffers().len(), distinct_buffers);
+        }
         Ok(())
     }
 

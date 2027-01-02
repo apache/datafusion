@@ -14,13 +14,14 @@ use arrow::array::{
 use arrow::compute::{SortOptions, cast, take_record_batch};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
+use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow::util::pretty::pretty_format_batches;
 use datafusion::common::JoinSide;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::expressions::BinaryExpr;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{
@@ -28,10 +29,9 @@ use datafusion::physical_plan::joins::{
     SortMergeJoinExec,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, common};
+use datafusion::physical_plan::{collect, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::{NullEquality, ScalarValue};
-use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
@@ -41,6 +41,7 @@ use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 
 use itertools::Itertools;
 use rand::Rng;
+use rand::seq::SliceRandom;
 use rand::{SeedableRng, rngs::StdRng};
 use test_utils::stagger_batch_with_seed;
 
@@ -1910,6 +1911,7 @@ fn pwmj_plan(
     right: Arc<dyn ExecutionPlan>,
     op: Operator,
     join_type: JoinType,
+    projection: Option<Vec<usize>>,
 ) -> Arc<dyn ExecutionPlan> {
     // Matches `PiecewiseMergeJoinExec::required_input_ordering`: descending for `<`/`<=`,
     // ascending for `>`/`>=`, reversing NULL placement too. Right existence joins require no
@@ -1936,7 +1938,10 @@ fn pwmj_plan(
     // `num_partitions` is 1 while the streamed side has up to 3: the final-pass counter must
     // come from the streamed side's partition count, not from this argument.
     Arc::new(
-        PiecewiseMergeJoinExec::try_new(buffered, right, on, op, join_type, 1).unwrap(),
+        PiecewiseMergeJoinExec::try_new(buffered, right, on, op, join_type, 1)
+            .unwrap()
+            .with_projection(projection)
+            .unwrap(),
     )
 }
 
@@ -1945,6 +1950,7 @@ fn pwmj_nlj_oracle_plan<K: PwmjFuzzKey>(
     right: Arc<dyn ExecutionPlan>,
     op: Operator,
     join_type: JoinType,
+    projection: Option<Vec<usize>>,
 ) -> Arc<dyn ExecutionPlan> {
     let intermediate_schema = Schema::new(vec![
         arrow::datatypes::Field::new("k", K::data_type(), true),
@@ -1967,7 +1973,8 @@ fn pwmj_nlj_oracle_plan<K: PwmjFuzzKey>(
     ];
     let filter = JoinFilter::new(expr, column_indices, Arc::new(intermediate_schema));
     Arc::new(
-        NestedLoopJoinExec::try_new(left, right, Some(filter), &join_type, None).unwrap(),
+        NestedLoopJoinExec::try_new(left, right, Some(filter), &join_type, projection)
+            .unwrap(),
     )
 }
 
@@ -1990,15 +1997,6 @@ async fn pwmj_collect_id_pairs(
     task_ctx: Arc<TaskContext>,
     payload: &DataType,
 ) -> Vec<(Option<i32>, Option<i32>)> {
-    let streams = (0..plan.output_partitioning().partition_count())
-        .map(|partition| plan.execute(partition, Arc::clone(&task_ctx)).unwrap())
-        .collect::<Vec<_>>();
-    let per_partition =
-        futures::future::join_all(streams.into_iter().map(|stream| {
-            SpawnedTask::spawn(async move { common::collect(stream).await })
-        }))
-        .await;
-
     let id_column = |batch: &RecordBatch, col: usize| {
         batch
             .column(col)
@@ -2009,24 +2007,27 @@ async fn pwmj_collect_id_pairs(
     };
 
     let mut pairs = Vec::new();
-    for batches in per_partition {
-        for batch in batches.unwrap().unwrap() {
-            let left = id_column(&batch, 0);
-            pwmj_check_payload(&batch, 0, 2, payload);
-            // Left is (id, k, p), so the right side's `id` follows it -- when there is one.
-            let right = (batch.num_columns() > 3).then(|| {
-                pwmj_check_payload(&batch, 3, 5, payload);
-                id_column(&batch, 3)
-            });
-            for row in 0..batch.num_rows() {
-                pairs.push((
-                    left.is_valid(row).then(|| left.value(row)),
-                    right
-                        .as_ref()
-                        .filter(|r| r.is_valid(row))
-                        .map(|r| r.value(row)),
-                ));
-            }
+    for batch in collect_partitioned(plan, task_ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        let left = id_column(&batch, 0);
+        pwmj_check_payload(&batch, 0, 2, payload);
+        // Left is (id, k, p), so the right side's `id` follows it -- when there is one.
+        let right = (batch.num_columns() > 3).then(|| {
+            pwmj_check_payload(&batch, 3, 5, payload);
+            id_column(&batch, 3)
+        });
+        for row in 0..batch.num_rows() {
+            pairs.push((
+                left.is_valid(row).then(|| left.value(row)),
+                right
+                    .as_ref()
+                    .filter(|r| r.is_valid(row))
+                    .map(|r| r.value(row)),
+            ));
         }
     }
     pairs.sort_unstable();
@@ -2042,34 +2043,28 @@ async fn pwmj_collect_mark_pairs(
     task_ctx: Arc<TaskContext>,
     payload: &DataType,
 ) -> Vec<(i32, bool)> {
-    let streams = (0..plan.output_partitioning().partition_count())
-        .map(|partition| plan.execute(partition, Arc::clone(&task_ctx)).unwrap())
-        .collect::<Vec<_>>();
-    let per_partition =
-        futures::future::join_all(streams.into_iter().map(|stream| {
-            SpawnedTask::spawn(async move { common::collect(stream).await })
-        }))
-        .await;
-
     let mut pairs = Vec::new();
-    for batches in per_partition {
-        for batch in batches.unwrap().unwrap() {
-            let id = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            pwmj_check_payload(&batch, 0, 2, payload);
-            // `mark` is always the last column: it is appended after either side's own
-            // columns (see `build_join_schema`).
-            let mark = batch
-                .column(batch.num_columns() - 1)
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                pairs.push((id.value(row), mark.value(row)));
-            }
+    for batch in collect_partitioned(plan, task_ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        let id = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        pwmj_check_payload(&batch, 0, 2, payload);
+        // `mark` is always the last column: it is appended after either side's own
+        // columns (see `build_join_schema`).
+        let mark = batch
+            .column(batch.num_columns() - 1)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            pairs.push((id.value(row), mark.value(row)));
         }
     }
     pairs.sort_unstable();
@@ -2178,9 +2173,21 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
         // Staggered streamed batches mix rows that can and cannot match, so the classic joins
         // set some aside before the sort and map the rest back to their rows.
         let stagger_seed = Some(seed);
+        // An embedded projection for the classic joins: any subset of the six join columns
+        // `[l.id, l.k, l.p, r.id, r.k, r.p]`, in any order, possibly empty. Drawn last, so
+        // the inputs above are the ones each seed drew before.
+        let mut projection: Vec<usize> = (0..6).collect();
+        projection.shuffle(&mut rng);
+        projection.truncate(rng.random_range(0..=6));
 
         for op in ops {
             for join_type in join_types {
+                let context = format!(
+                    "key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
+                     nparts={nparts} buffered_nparts={buffered_nparts} projection={projection:?} \
+                     left_keys={left_keys:?} right_keys={right_keys:?}",
+                    std::any::type_name::<K>(),
+                );
                 // Fanned out only for the right existence joins, whose buffered side is
                 // folded one partition per task and then combined -- a reduction the
                 // single-partition shape below never reaches.
@@ -2213,6 +2220,7 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                             ),
                             op,
                             join_type,
+                            None,
                         ),
                         Arc::clone(task_ctx),
                         payload,
@@ -2224,20 +2232,14 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                             pwmj_single_exec(&right_ids, &right_keys, payload),
                             op,
                             join_type,
+                            None,
                         ),
                         Arc::clone(task_ctx),
                         payload,
                     )
                     .await;
 
-                    assert_eq!(
-                        got,
-                        want,
-                        "mismatch key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
-                         nparts={nparts} buffered_nparts={buffered_nparts} \
-                         left_keys={left_keys:?} right_keys={right_keys:?}",
-                        std::any::type_name::<K>(),
-                    );
+                    assert_eq!(got, want, "mismatch {context}");
                     continue;
                 }
 
@@ -2253,6 +2255,7 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                         ),
                         op,
                         join_type,
+                        None,
                     ),
                     Arc::clone(task_ctx),
                     payload,
@@ -2264,23 +2267,84 @@ async fn run_pwmj_fuzz<K: PwmjFuzzKey + std::fmt::Debug>(
                         pwmj_single_exec(&right_ids, &right_keys, payload),
                         op,
                         join_type,
+                        None,
                     ),
                     Arc::clone(task_ctx),
                     payload,
                 )
                 .await;
 
+                assert_eq!(got, want, "mismatch {context}");
+
+                if !matches!(
+                    join_type,
+                    JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+                ) {
+                    continue;
+                }
+                let got = pwmj_plan(
+                    pwmj_single_exec(&left_ids, &left_keys, payload),
+                    pwmj_parts_exec(
+                        &right_ids,
+                        &right_keys,
+                        nparts,
+                        stagger_seed,
+                        payload,
+                    ),
+                    op,
+                    join_type,
+                    Some(projection.clone()),
+                );
+                let want = pwmj_nlj_oracle_plan::<K>(
+                    pwmj_single_exec(&left_ids, &left_keys, payload),
+                    pwmj_single_exec(&right_ids, &right_keys, payload),
+                    op,
+                    join_type,
+                    Some(projection.clone()),
+                );
+                assert_eq!(got.schema(), want.schema(), "schema mismatch {context}");
                 assert_eq!(
-                    got,
-                    want,
-                    "mismatch key_type={} payload={payload} seed={seed} op={op:?} join_type={join_type:?} \
-                     nparts={nparts} buffered_nparts={buffered_nparts} \
-                     left_keys={left_keys:?} right_keys={right_keys:?}",
-                    std::any::type_name::<K>(),
+                    pwmj_collect_rows(got, Arc::clone(task_ctx)).await,
+                    pwmj_collect_rows(want, Arc::clone(task_ctx)).await,
+                    "projected mismatch {context}"
                 );
             }
         }
     }
+}
+
+/// Executes every output partition concurrently and returns the join's rows formatted as
+/// strings, sorted so partition interleaving does not affect the comparison. Unlike
+/// [`pwmj_collect_id_pairs`] it assumes no column layout, so it compares any projection;
+/// a zero-column output still yields one (empty) string per row, so its row count counts.
+async fn pwmj_collect_rows(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
+) -> Vec<String> {
+    let options = FormatOptions::default().with_null("NULL");
+    let mut rows = Vec::new();
+    for batch in collect_partitioned(plan, task_ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        let formatters = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options).unwrap())
+            .collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            rows.push(
+                formatters
+                    .iter()
+                    .map(|f| f.value(row).to_string())
+                    .join("|"),
+            );
+        }
+    }
+    rows.sort_unstable();
+    rows
 }
 
 /// A named, deterministic companion to [`fuzz_pwmj_matches_nested_loop`] for the two join
@@ -2389,6 +2453,7 @@ async fn pwmj_watermark_nulls_duplicates_multi_partition() {
                     ),
                     Operator::Lt,
                     join_type,
+                    None,
                 ),
                 Arc::clone(&task_ctx),
                 &DataType::Utf8View,
