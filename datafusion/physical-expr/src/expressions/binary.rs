@@ -1343,7 +1343,11 @@ enum ShortCircuitStrategy {
 }
 
 /// Maximum share of rows still needing evaluation before filtering.
-const PRE_SELECTION_THRESHOLD: f32 = 0.2;
+///
+/// Public only so that the adaptive conjunct ordering of `FilterExec` can
+/// model the same rule. Not part of the stable API.
+#[doc(hidden)]
+pub const PRE_SELECTION_THRESHOLD: f32 = 0.2;
 
 /// Whether `expr` or anything under it is volatile, like
 /// [`is_volatile`](datafusion_physical_expr_common::physical_expr::is_volatile),
@@ -1582,7 +1586,20 @@ fn select_rows(
 
 /// Whether evaluating `expr` on all rows is cheap and cannot fail.
 /// Inspired by `reorder_predicates`' cheap forms, with fallible forms excluded.
-fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+///
+/// Public only for the adaptive conjunct ordering of `FilterExec`. Not part of
+/// the stable API.
+#[doc(hidden)]
+pub fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    is_cheap_and_infallible_node(expr, schema)
+        && expr
+            .children()
+            .into_iter()
+            .all(|child| is_cheap_and_infallible(child, schema))
+}
+
+/// [`is_cheap_and_infallible`] for `expr` itself, without its children.
+fn is_cheap_and_infallible_node(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     use crate::expressions::{
         CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
     };
@@ -1592,7 +1609,7 @@ fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> boo
         expr.data_type(schema)
             .is_ok_and(|t| t.is_integer() || t.is_floating())
     };
-    let is_cheap = if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         match binary.op {
             Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom
             | And | Or => true,
@@ -1615,12 +1632,41 @@ fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> boo
             || expr.is::<NotExpr>()
             || expr.is::<IsNullExpr>()
             || expr.is::<IsNotNullExpr>()
+    }
+}
+
+/// Whether the values in a row can never make `expr` fail, whatever it costs.
+/// `false` when this is not known, for example for every scalar function.
+///
+/// `expr` can still fail in a way that does not depend on the row, for example
+/// when its regular expression does not compile. One successful evaluation
+/// rules that out.
+///
+/// Public only for the adaptive conjunct ordering of `FilterExec`. Not part of
+/// the stable API.
+#[doc(hidden)]
+pub fn is_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    use crate::expressions::{CaseExpr, LikeExpr, Literal, TryCastExpr};
+    use Operator::*;
+
+    let node_is_infallible = if is_cheap_and_infallible_node(expr, schema) {
+        true
+    } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        // A pattern that comes from a column can be invalid in some rows only.
+        matches!(
+            binary.op,
+            RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch
+        ) && binary.right.is::<Literal>()
+    } else if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        like.pattern().is::<Literal>()
+    } else {
+        expr.is::<CaseExpr>() || expr.is::<TryCastExpr>()
     };
-    is_cheap
+    node_is_infallible
         && expr
             .children()
             .into_iter()
-            .all(|child| is_cheap_and_infallible(child, schema))
+            .all(|child| is_infallible(child, schema))
 }
 
 /// Calls `f` on each conjunct of the `AND` chain under `expr`, left to right,
@@ -7060,6 +7106,50 @@ mod tests {
             Operator::RegexMatch,
             expr_lit("x")
         )));
+    }
+
+    #[test]
+    fn test_is_infallible() {
+        use datafusion_expr::{binary_expr, cast, try_cast, when};
+
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let is_infallible = |expr: &datafusion_expr::Expr| {
+            is_infallible(&logical2physical(expr, &schema), &schema)
+        };
+        let (a, s) = (logical_col("a"), logical_col("s"));
+        let quotient = expr_lit(10) / a.clone();
+        let regex = |pattern| binary_expr(s.clone(), Operator::RegexMatch, pattern);
+        let case = |then| {
+            when(a.clone().not_eq(expr_lit(0)), then)
+                .otherwise(expr_lit(1))
+                .unwrap()
+        };
+
+        for expr in [
+            a.clone().lt(expr_lit(5)),
+            s.clone().like(expr_lit("x%")),
+            regex(expr_lit("x+")),
+            try_cast(s.clone(), DataType::Int32).gt(expr_lit(1)),
+            case(a.clone()).gt(expr_lit(1)),
+            regex(expr_lit("x+")).or(a.clone().lt(expr_lit(5))),
+        ] {
+            assert!(is_infallible(&expr), "{expr}");
+        }
+        for expr in [
+            quotient.clone().gt(expr_lit(1)),
+            cast(s.clone(), DataType::Int32).gt(expr_lit(1)),
+            // The pattern of some rows can be invalid.
+            s.clone().like(s.clone()),
+            regex(s.clone()),
+            // `CASE` protects the division, but this check does not see that.
+            case(quotient.clone()).gt(expr_lit(1)),
+            a.clone().lt(expr_lit(5)).or(quotient.gt(expr_lit(1))),
+        ] {
+            assert!(!is_infallible(&expr), "{expr}");
+        }
     }
 
     #[test]

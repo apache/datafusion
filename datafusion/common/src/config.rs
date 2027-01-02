@@ -1161,6 +1161,16 @@ config_namespace! {
         ///
         /// Disabled by default, set to a number greater than 0 for enabling it.
         pub hash_join_buffering_capacity: usize, default = 0
+
+        /// (experimental) When true, `FilterExec` measures the selectivity and
+        /// the evaluation time of each conjunct of an `AND` predicate on the
+        /// first batches of each partition. Then it evaluates first the conjuncts
+        /// that remove the most rows per unit of time. The query result does not
+        /// change. A conjunct never moves across a conjunct that may fail for
+        /// some rows, such as `1 / b > 2` or a scalar function, so the errors do
+        /// not change either. Predicates with volatile expressions are never
+        /// reordered.
+        pub adaptive_filter_reordering: bool, default = false
     }
 }
 

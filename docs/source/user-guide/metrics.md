@@ -25,9 +25,10 @@ DataFusion operators expose runtime metrics so you can understand where time is 
 
 ### FilterExec
 
-| Metric      | Description                                                       |
-| ----------- | ----------------------------------------------------------------- |
-| selectivity | Selectivity of the filter, calculated as output_rows / input_rows |
+| Metric            | Description                                                                                                                                                                                                                      |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| selectivity       | Selectivity of the filter, calculated as output_rows / input_rows                                                                                                                                                                |
+| adaptive_reorders | Number of partition streams that changed the order of the conjuncts of the predicate. Only present when `datafusion.execution.adaptive_filter_reordering` is true and at least two conjuncts of the predicate can change places. |
 
 ### HashJoinExec
 
