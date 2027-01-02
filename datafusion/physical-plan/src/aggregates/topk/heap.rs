@@ -170,7 +170,12 @@ where
         }
         let new_val = self.batch.value(row_idx);
         let worst_val = self.heap.worst_val().expect("Missing root");
-        (!self.desc && new_val > *worst_val) || (self.desc && new_val < *worst_val)
+        let ordering = new_val.comp(worst_val);
+        if self.desc {
+            ordering.is_lt()
+        } else {
+            ordering.is_gt()
+        }
     }
 
     fn worst_map_idx(&self) -> usize {
