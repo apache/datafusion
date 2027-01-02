@@ -101,7 +101,9 @@ use crate::ExecutionPlan;
 use crate::aggregates::{AggregateExec, AggregateMode};
 use crate::execution_plan::CardinalityEffect;
 use crate::filter::{FilterExec, null_check_column};
-use crate::joins::{CrossJoinExec, HashJoinExec, JoinOnRef, SortMergeJoinExec};
+#[expect(deprecated)]
+use crate::joins::CrossJoinExec;
+use crate::joins::{HashJoinExec, JoinOnRef, SortMergeJoinExec};
 use crate::limit::{GlobalLimitExec, LocalLimitExec};
 use crate::projection::ProjectionExec;
 use crate::statistics::{ChildStats, StatisticsArgs, StatisticsContext};

@@ -31,6 +31,7 @@ use datafusion_physical_plan::execution_plan::{
     Boundedness, EmissionType, ExecutionPlan, PlanProperties,
 };
 use datafusion_physical_plan::filter::FilterExec;
+#[expect(deprecated)]
 use datafusion_physical_plan::joins::CrossJoinExec;
 use datafusion_physical_plan::statistics::StatisticsArgs;
 use datafusion_physical_plan::{
@@ -139,6 +140,7 @@ fn build_coalesce_chain(depth: usize) -> Arc<dyn ExecutionPlan> {
 /// Build a balanced binary tree of CrossJoinExec with 2^depth leaves.
 /// Mirrors the plan shape produced by multi-way self-joins like the
 /// `physical_many_self_joins` benchmark in sql_planner.rs (#19795).
+#[expect(deprecated)]
 fn build_cross_join_tree(depth: usize, next_col: &mut usize) -> Arc<dyn ExecutionPlan> {
     if depth == 0 {
         let col_name = format!("c{next_col}");

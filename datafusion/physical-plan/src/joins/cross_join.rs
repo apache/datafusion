@@ -5,6 +5,8 @@
 //! Defines the cross join plan for loading the left side of the cross join
 //! and producing batches in parallel for the right partitions
 
+#![expect(deprecated, reason = "implements the deprecated `CrossJoinExec`")]
+
 use std::future::poll_fn;
 use std::sync::Arc;
 
@@ -67,6 +69,10 @@ struct JoinLeftData {
 /// loading of the left side with the processing in each output stream.
 /// Therefore it can not be [`Clone`]
 #[derive(Debug)]
+#[deprecated(
+    since = "57.0.0",
+    note = "Cross joins are planned as `NestedLoopJoinExec`, which can spill. Use `NestedLoopJoinExec::try_new` with `JoinType::Inner` and no filter"
+)]
 pub struct CrossJoinExec {
     /// left (build) side which gets loaded in memory
     pub left: Arc<dyn ExecutionPlan>,

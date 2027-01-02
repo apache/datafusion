@@ -141,6 +141,20 @@ fn roundtrip_nested_loop_join() -> Result<()> {
     Ok(())
 }
 
+/// A plan serialized with the deprecated `CrossJoinExec` still decodes.
+#[test]
+#[expect(deprecated)]
+fn roundtrip_cross_join() -> Result<()> {
+    let left = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let right = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)]));
+    roundtrip_test(Arc::new(
+        datafusion::physical_plan::joins::CrossJoinExec::new(
+            Arc::new(EmptyExec::new(left)),
+            Arc::new(EmptyExec::new(right)),
+        ),
+    ))
+}
+
 /// Regression: proto3 `repeated` fields cannot distinguish "absent" from "empty",
 /// so a naive encoding collapses `Some(vec![])` and `None` into the same wire
 /// representation. `try_embed_projection` (DataFusion 53+) produces

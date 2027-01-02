@@ -14,6 +14,25 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### Cross joins are planned as `NestedLoopJoinExec`; `CrossJoinExec` is deprecated
+
+The physical planner now plans a join with no join condition as an inner
+`NestedLoopJoinExec` without a filter, instead of `CrossJoinExec` ([#28553]).
+Unlike `CrossJoinExec`, `NestedLoopJoinExec` can spill its build side to disk
+when memory runs out. `CrossJoinExec` is deprecated and still runs, so plans
+that build it directly or were serialized with it keep working.
+
+If your code:
+
+- Builds `CrossJoinExec::new(left, right)`, build
+  `NestedLoopJoinExec::try_new(left, right, None, &JoinType::Inner, None)?`
+  instead.
+- Matches on `CrossJoinExec` in a physical optimizer rule or plan visitor,
+  match an inner `NestedLoopJoinExec` whose `filter()` is `None` as well.
+  Plans built by DataFusion no longer contain `CrossJoinExec`.
+
+[#28553]: https://github.com/apache/datafusion/pull/28553
+
 ### `PartitionedFile` no longer has `ordering` or `table_reference`
 
 `PartitionedFile` now holds only what a scan reads ([#28859]). `ListingTable`
