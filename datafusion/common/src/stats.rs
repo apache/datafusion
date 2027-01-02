@@ -575,9 +575,45 @@ impl Statistics {
                 } else if nr <= fetch_val && skip == 0 {
                     // If the input does not reach the `fetch` globally, and `skip`
                     // is zero (meaning the input and output are identical), return
-                    // input stats as is.
+                    // input stats as is. Only an exact row count proves that.
                     // TODO: Can input stats still be used, but adjusted, when `skip`
                     //       is non-zero?
+                    if self.num_rows.is_exact().unwrap() {
+                        return Ok(self);
+                    }
+                    // The estimate may be too low, in which case the fetch drops
+                    // rows. Dropping rows cannot add nulls, and `fetch >= nr > 0`
+                    // keeps at least one row, so a column with one value in every
+                    // row keeps that value.
+                    self.total_byte_size = self.total_byte_size.to_inexact();
+                    self.column_statistics = self
+                        .column_statistics
+                        .into_iter()
+                        .map(|cs| {
+                            if cs.null_count != Precision::Exact(0) {
+                                return cs.to_inexact();
+                            }
+                            let singleton = cs.is_singleton().then(|| {
+                                (
+                                    cs.min_value.clone(),
+                                    cs.max_value.clone(),
+                                    cs.distinct_count,
+                                )
+                            });
+                            let mut cs = cs.to_inexact();
+                            cs.null_count = Precision::Exact(0);
+                            if let Some((min_value, max_value, distinct_count)) =
+                                singleton
+                            {
+                                cs.min_value = min_value;
+                                cs.max_value = max_value;
+                                if distinct_count == Precision::Exact(1) {
+                                    cs.distinct_count = distinct_count;
+                                }
+                            }
+                            cs
+                        })
+                        .collect();
                     return Ok(self);
                 } else if nr - skip <= fetch_val {
                     // After `skip` input rows are skipped, the remaining rows are
@@ -2586,6 +2622,68 @@ mod tests {
         assert_eq!(result.num_rows, Precision::Exact(50));
         // 50/100 = 0.5, so 800 * 0.5 = 400
         assert_eq!(result.total_byte_size, Precision::Inexact(400));
+    }
+
+    #[test]
+    fn test_with_fetch_row_estimate_within_fetch() {
+        let exact_column = |null_count| ColumnStatistics {
+            null_count: Precision::Exact(null_count),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(2000))),
+            min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
+            sum_value: Precision::Exact(ScalarValue::Int64(Some(5000))),
+            distinct_count: Precision::Exact(100),
+            byte_size: Precision::Exact(800),
+        };
+        let singleton_column = |null_count| ColumnStatistics {
+            null_count: Precision::Exact(null_count),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+            min_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+            sum_value: Precision::Exact(ScalarValue::Int64(Some(500))),
+            distinct_count: Precision::Exact(1),
+            byte_size: Precision::Exact(800),
+        };
+        let stats = |num_rows| Statistics {
+            num_rows,
+            total_byte_size: Precision::Exact(3200),
+            column_statistics: vec![
+                exact_column(0),
+                exact_column(5),
+                singleton_column(0),
+                singleton_column(5),
+            ],
+        };
+
+        // An exact count within the fetch proves that no row is dropped
+        let exact = stats(Precision::Exact(100));
+        assert_eq!(exact.clone().with_fetch(Some(150), 0, 1).unwrap(), exact);
+
+        // An estimate may be too low, so the fetch may drop rows
+        let result = stats(Precision::Inexact(100))
+            .with_fetch(Some(150), 0, 1)
+            .unwrap();
+        assert_eq!(result.num_rows, Precision::Inexact(100));
+        assert_eq!(result.total_byte_size, Precision::Inexact(3200));
+        assert_eq!(
+            result.column_statistics,
+            vec![
+                ColumnStatistics {
+                    // Dropping rows cannot add nulls
+                    null_count: Precision::Exact(0),
+                    ..exact_column(0).to_inexact()
+                },
+                exact_column(5).to_inexact(),
+                ColumnStatistics {
+                    // At least one row remains, and every row holds 5
+                    null_count: Precision::Exact(0),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+                    max_value: Precision::Exact(ScalarValue::Int64(Some(5))),
+                    distinct_count: Precision::Exact(1),
+                    ..singleton_column(0).to_inexact()
+                },
+                // The nulls may be among the dropped rows
+                singleton_column(5).to_inexact(),
+            ]
+        );
     }
 
     #[test]
