@@ -20,9 +20,11 @@ use datafusion_common::types::{
     NativeType, logical_float32, logical_float64, logical_int32,
 };
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
+use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    Coercion, ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs,
+    Coercion, ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDFImpl, Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
@@ -450,6 +452,18 @@ impl ScalarUDFImpl for RoundFunc {
         } else {
             Ok(SortProperties::Unordered)
         }
+    }
+
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        if args.len() != 1 {
+            return Ok(PreimageResult::None);
+        }
+        super::preimage::preimage(super::preimage::Rounding::Round, args, lit_expr, info)
     }
 
     fn documentation(&self) -> Option<&Documentation> {
@@ -993,12 +1007,19 @@ fn round_decimal_or_zero<V: ArrowNativeTypeOp>(
 mod test {
     use std::sync::Arc;
 
+    use super::RoundFunc;
+    use crate::math::preimage::test_utils::{
+        assert_preimage_none, assert_preimage_none_with_arg_type, assert_preimage_range,
+        assert_preimage_range_with_arg_type, simplify_context_for,
+    };
     use arrow::array::{ArrayRef, Float32Array, Float64Array, Int64Array};
     use arrow::datatypes::DataType;
+    use arrow_buffer::i256;
     use datafusion_common::DataFusionError;
     use datafusion_common::ScalarValue;
     use datafusion_common::cast::{as_float32_array, as_float64_array};
-    use datafusion_expr::ColumnarValue;
+    use datafusion_expr::preimage::PreimageResult;
+    use datafusion_expr::{ColumnarValue, ScalarUDFImpl, col, lit};
 
     fn round_arrays(
         value: ArrayRef,
@@ -1135,5 +1156,125 @@ mod test {
             result,
             Err(DataFusionError::ArrowError(_, _)) | Err(DataFusionError::Execution(_))
         ));
+    }
+
+    fn assert_f64_preimage_range(n: f64, lower: f64, upper: f64) {
+        assert_preimage_range(
+            &RoundFunc::new(),
+            ScalarValue::Float64(Some(n)),
+            ScalarValue::Float64(Some(lower)),
+            ScalarValue::Float64(Some(upper)),
+        );
+    }
+
+    #[test]
+    fn test_round_preimage_float() {
+        assert_f64_preimage_range(5.0, 4.5, 5.5);
+        // next_up(n) - 0.5 differs from next_up(n - 0.5) for -4, -1 and 0, but not
+        // for values such as -5.
+        assert_f64_preimage_range(-4.0, (-4.5_f64).next_up(), (-3.5_f64).next_up());
+        assert_f64_preimage_range(-1.0, (-1.5_f64).next_up(), (-0.5_f64).next_up());
+        assert_f64_preimage_range(0.0, (-0.5_f64).next_up(), 0.5);
+        assert_f64_preimage_range(-0.0, (-0.5_f64).next_up(), 0.5);
+    }
+
+    #[test]
+    fn test_round_preimage_large_float() {
+        // From 2^52 on, f64 cannot represent n - 0.5 and n + 0.5 exactly.
+        let limit = 2.0_f64.powi(52);
+        let n = limit - 1.0;
+        assert_f64_preimage_range(n, n - 0.5, n + 0.5);
+
+        // n + 0.5 rounds back to n
+        assert_preimage_none(&RoundFunc::new(), ScalarValue::Float64(Some(limit)));
+        // n + 0.5 rounds to n + 1, and n - 0.5 to n - 1
+        assert_preimage_none(&RoundFunc::new(), ScalarValue::Float64(Some(limit + 1.0)));
+        // n + 0.5 is exact, only n - 0.5 rounds back to n
+        assert_preimage_none(&RoundFunc::new(), ScalarValue::Float64(Some(-limit)));
+    }
+
+    fn assert_decimal128_preimage_range(n: i128, scale: i8, lower: i128, upper: i128) {
+        assert_preimage_range(
+            &RoundFunc::new(),
+            ScalarValue::Decimal128(Some(n), 10, scale),
+            ScalarValue::Decimal128(Some(lower), 10, scale),
+            ScalarValue::Decimal128(Some(upper), 10, scale),
+        );
+    }
+
+    #[test]
+    fn test_round_preimage_decimal() {
+        // round(x) = 5.00 -> [4.50, 5.50)
+        assert_decimal128_preimage_range(500, 2, 450, 550);
+        // round(x) = -5.00 -> (-5.50, -4.50] -> [-5.49, -4.49)
+        assert_decimal128_preimage_range(-500, 2, -549, -449);
+        // round(x) = 0.00 -> (-0.50, 0.50) -> [-0.49, 0.50)
+        assert_decimal128_preimage_range(0, 2, -49, 50);
+
+        assert_preimage_range(
+            &RoundFunc::new(),
+            ScalarValue::Decimal256(Some(i256::from(-500)), 76, 2),
+            ScalarValue::Decimal256(Some(i256::from(-549)), 76, 2),
+            ScalarValue::Decimal256(Some(i256::from(-449)), 76, 2),
+        );
+
+        // round(x) = 5.50 has no solution
+        assert_preimage_none(
+            &RoundFunc::new(),
+            ScalarValue::Decimal128(Some(550), 10, 2),
+        );
+    }
+
+    #[test]
+    fn test_round_preimage_decimal_scale_zero() {
+        // 0.5 is not representable, so round(x) = n only matches n itself
+        assert_decimal128_preimage_range(5, 0, 5, 6);
+        assert_decimal128_preimage_range(-5, 0, -5, -4);
+        assert_decimal128_preimage_range(0, 0, 0, 1);
+    }
+
+    #[test]
+    fn test_round_preimage_decimal_rescales_to_argument_scale() {
+        // round(DECIMAL(10,2)) returns DECIMAL(10,0), so the literal has scale 0
+        assert_preimage_range_with_arg_type(
+            &RoundFunc::new(),
+            ScalarValue::Decimal128(Some(5), 10, 0),
+            DataType::Decimal128(10, 2),
+            ScalarValue::Decimal128(Some(450), 10, 2),
+            ScalarValue::Decimal128(Some(550), 10, 2),
+        );
+    }
+
+    #[test]
+    fn test_round_preimage_integer_literal_returns_none() {
+        // Before type coercion the argument can be a float, for which the
+        // integer range [5, 6) would drop 4.5 and keep 5.5.
+        assert_preimage_none_with_arg_type(
+            &RoundFunc::new(),
+            ScalarValue::Int64(Some(5)),
+            DataType::Float64,
+        );
+    }
+
+    #[test]
+    fn test_round_preimage_decimal_places_returns_none() {
+        let result = RoundFunc::new()
+            .preimage(
+                &[col("x"), lit(2_i32)],
+                &lit(5.0_f64),
+                &simplify_context_for(DataType::Float64),
+            )
+            .unwrap();
+        assert!(matches!(result, PreimageResult::None));
+    }
+
+    #[test]
+    fn test_round_preimage_float_argument_type_mismatch_returns_none() {
+        // next_up is a larger step in f32, so the range would drop -5.4999999
+        assert_preimage_none_with_arg_type(
+            &RoundFunc::new(),
+            ScalarValue::Float32(Some(-5.0)),
+            DataType::Float64,
+        );
     }
 }
