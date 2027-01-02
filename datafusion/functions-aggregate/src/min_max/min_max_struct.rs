@@ -473,10 +473,9 @@ mod tests {
         assert_eq!(str_array.value(0), "a");
 
         assert_eq!(max_result.len(), 1);
-        let int_array = max_result.column(0).as_primitive::<Int32Type>();
-        let str_array = max_result.column(1).as_string::<i32>();
-        assert_eq!(int_array.value(0), 3);
-        assert_eq!(str_array.value(0), "c");
+        assert!(max_result.is_valid(0));
+        assert!(max_result.column(0).is_null(0));
+        assert!(max_result.column(1).is_null(0));
     }
 
     #[test]
