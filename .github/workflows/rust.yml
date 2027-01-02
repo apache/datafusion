@@ -119,9 +119,11 @@ jobs:
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 15
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -148,10 +150,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -185,10 +189,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -220,10 +226,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -246,10 +254,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -311,9 +321,11 @@ jobs:
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -354,12 +366,14 @@ jobs:
     runs-on: *ASF_RUNNER_32_CPU
     timeout-minutes: 90
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
       volumes:
         - /usr/local:/host/usr/local
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
@@ -418,6 +432,8 @@ jobs:
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         run: rustup toolchain install
@@ -453,10 +469,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
@@ -481,10 +499,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
@@ -500,10 +520,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Run cargo doc
@@ -520,6 +542,8 @@ jobs:
       CXX_wasm32_unknown_unknown: clang++-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - parallel:
           - name: Setup for wasm32
             run: |
@@ -547,10 +571,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 45
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - parallel:
           - name: Setup Rust toolchain
@@ -574,7 +600,7 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     services:
       postgres:
         image: postgres:15
@@ -592,6 +618,8 @@ jobs:
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
@@ -608,10 +636,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
@@ -637,6 +667,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/checkout-test-data
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-macos-aarch64-builder
@@ -651,6 +683,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Install protoc
@@ -670,6 +704,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Run
@@ -683,6 +719,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check workflow tool installs
         run: ci/scripts/check_no_cargo_install_in_workflows.sh
 
@@ -693,10 +731,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 60
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Rust Dependency Cache
@@ -717,6 +757,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install taplo
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e  # v2.91.9
         with:
@@ -731,10 +773,12 @@ jobs:
     runs-on: *ASF_RUNNER_16_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -756,10 +800,12 @@ jobs:
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - parallel:
           - name: Mark repository as safe for git
@@ -785,6 +831,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - run: python3 ci/scripts/check_examples_datafusion_crates.py
 
   # Verify MSRV for the crates which are directly used by other projects:
@@ -798,9 +846,11 @@ jobs:
     runs-on: *ASF_RUNNER_4_CPU
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: amd64/rust@sha256:c3f26bddaf9e3f127472efbae99655ef312dd22000105375a056b8e9f5d40771 # v1.101.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Install cargo-msrv
@@ -852,6 +902,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-rustup
       - name: Check dependencies
