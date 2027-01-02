@@ -20,8 +20,10 @@ use datafusion::physical_plan::joins::{
     PiecewiseMergeJoinExec, SortMergeJoinExec, StreamJoinPartitionMode,
     SymmetricHashJoinExec,
 };
+use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
+use datafusion_common::config::{AsOfJoinMode, ConfigOptions};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{JoinSide, NullEquality, Result};
 use datafusion_physical_expr::PhysicalExpr;
@@ -110,6 +112,33 @@ fn roundtrip_asof_join() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn roundtrip_partitioned_asof_join() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("symbol", DataType::Utf8, true),
+        Field::new("ts", DataType::Int64, true),
+    ]));
+    let mut config = ConfigOptions::new();
+    config.optimizer.asof_join_mode = AsOfJoinMode::Partitioned;
+    let join = AsOfJoinExec::try_new(
+        Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        Arc::new(EmptyExec::new(schema)),
+        vec![(
+            Arc::new(Column::new("symbol", 0)) as _,
+            Arc::new(Column::new("symbol", 0)) as _,
+        )],
+        AsOfMatchExpr::new(
+            Arc::new(Column::new("ts", 1)),
+            Operator::GtEq,
+            Arc::new(Column::new("ts", 1)),
+        ),
+        None,
+    )?
+    .choose_partition_mode(&config, &StatisticsContext::new())?;
+    assert_eq!(join.mode(), AsOfJoinMode::Partitioned);
+    roundtrip_test(Arc::new(join))
 }
 
 #[test]

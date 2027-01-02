@@ -8,31 +8,11 @@ use datafusion_execution::async_try_stream;
 use futures::TryStreamExt;
 
 use crate::SendableRecordBatchStream;
-use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, Gauge, MetricBuilder};
+use crate::metrics::BaselineMetrics;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
 use super::asof_processor::{AsOfProcessor, JoinStep};
 use super::input::EvaluatedBatchStream;
-
-pub(super) struct AsOfJoinMetrics {
-    /// Standard output-row and elapsed-compute metrics.
-    pub(super) baseline: BaselineMetrics,
-    /// Peak bytes retained for the shared right input.
-    ///
-    /// `peak_memory_usage` records this as `MetricValue::PeakMemoryUsage`; `Gauge`
-    /// is the handle used to update that metric.
-    pub(super) build_mem_used: Gauge,
-}
-
-impl AsOfJoinMetrics {
-    pub(super) fn new(partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
-        Self {
-            baseline: BaselineMetrics::new(metrics, partition),
-            build_mem_used: MetricBuilder::new(metrics)
-                .peak_memory_usage("build_mem_used", partition),
-        }
-    }
-}
 
 /// Supplies input and observes output for one partition's synchronous processor.
 pub(super) struct AsOfJoinStream {
@@ -40,7 +20,7 @@ pub(super) struct AsOfJoinStream {
     pub(super) left: EvaluatedBatchStream,
     pub(super) right: EvaluatedBatchStream,
     pub(super) processor: AsOfProcessor,
-    pub(super) metrics: AsOfJoinMetrics,
+    pub(super) metrics: BaselineMetrics,
 }
 
 impl AsOfJoinStream {
@@ -52,7 +32,7 @@ impl AsOfJoinStream {
             mut processor,
             metrics,
         } = self;
-        let elapsed_compute = metrics.baseline.elapsed_compute().clone();
+        let elapsed_compute = metrics.elapsed_compute().clone();
         let stream = async_try_stream(|mut emitter| async move {
             loop {
                 let step = {
@@ -80,6 +60,6 @@ impl AsOfJoinStream {
             Ok(())
         });
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, metrics.baseline, None))
+        Box::pin(ObservedStream::new(stream, metrics, None))
     }
 }

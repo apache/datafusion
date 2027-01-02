@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{Schema, SchemaRef};
+use datafusion_common::config::{AsOfJoinMode, ConfigOptions};
 #[cfg(feature = "proto")]
 use datafusion_common::internal_err;
 use datafusion_common::stats::Precision;
@@ -27,11 +28,14 @@ use datafusion_physical_expr_common::physical_expr::{
 };
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 
+use crate::common::spawn_buffered;
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{ColumnIndex, JoinOn, OnceAsync, build_join_schema};
-use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use crate::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
+};
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
-use crate::statistics::{ChildStats, StatisticsArgs};
+use crate::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, InputDistributionRequirements, PlanProperties,
@@ -40,7 +44,7 @@ use crate::{
 
 use super::asof_processor::AsOfProcessor;
 use super::input::{BroadcastRightInput, EvaluatedBatchStream, evaluate_stream};
-use super::stream::{AsOfJoinMetrics, AsOfJoinStream};
+use super::stream::AsOfJoinStream;
 
 /// Physical ordered comparison for an ASOF join.
 #[derive(Debug, Clone)]
@@ -60,7 +64,30 @@ impl AsOfMatchExpr {
     }
 }
 
-/// A broadcast sort-merge ASOF join that emits one row for every left row.
+/// The physical mode after resolving [`AsOfJoinMode::Auto`].
+///
+/// It also stores any runtime state specific to the chosen mode.
+#[derive(Debug)]
+enum ExecutionMode {
+    Broadcast(OnceAsync<BroadcastRightInput>),
+    Partitioned,
+}
+
+impl ExecutionMode {
+    fn broadcast() -> Self {
+        Self::Broadcast(OnceAsync::default())
+    }
+
+    /// Preserve the mode without sharing the broadcast input across executions.
+    fn fresh(&self) -> Self {
+        match self {
+            Self::Broadcast(_) => Self::broadcast(),
+            Self::Partitioned => Self::Partitioned,
+        }
+    }
+}
+
+/// A sort-merge ASOF join that emits one row for every left row.
 ///
 /// Before projection, the [output schema](JoinType#output-schema)
 /// follows the rules for a left outer join.
@@ -76,18 +103,19 @@ pub struct AsOfJoinExec {
     column_indices: Vec<ColumnIndex>,
     /// Optional indices into the full left-then-right join schema.
     pub(super) projection: Option<ProjectionRef>,
+    mode: ExecutionMode,
     metrics: ExecutionPlanMetricsSet,
     /// Required ordering for each left partition.
     left_ordering: LexOrdering,
-    /// Required global ordering for the single right partition.
+    /// Required ordering for each right partition.
     right_ordering: LexOrdering,
-    /// Shared collection future that materializes the right input only once.
-    right_fut: OnceAsync<BroadcastRightInput>,
     cache: Arc<PlanProperties>,
 }
 
 impl AsOfJoinExec {
-    /// Creates a bounded ASOF join over sorted inputs.
+    /// Creates a bounded ASOF join over sorted inputs. The join runs in
+    /// [`AsOfJoinMode::Broadcast`] unless [`Self::choose_partition_mode`]
+    /// chooses otherwise.
     ///
     /// The match operator must be `<`, `<=`, `>`, or `>=`. Equality and match
     /// expressions must be deterministic, reference only their corresponding
@@ -106,7 +134,27 @@ impl AsOfJoinExec {
         match_condition: AsOfMatchExpr,
         projection: Option<Vec<usize>>,
     ) -> Result<Self> {
-        validate_asof_join(left.as_ref(), right.as_ref(), &on, &match_condition)?;
+        Self::try_new_with_mode(
+            left,
+            right,
+            on,
+            match_condition,
+            projection,
+            ExecutionMode::broadcast(),
+        )
+    }
+
+    /// [`Self::try_new`] for a join whose mode is already chosen, such as a
+    /// copy of an existing join.
+    fn try_new_with_mode(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: JoinOn,
+        match_condition: AsOfMatchExpr,
+        projection: Option<Vec<usize>>,
+        mode: ExecutionMode,
+    ) -> Result<Self> {
+        validate_asof_join(left.as_ref(), right.as_ref(), &on, &match_condition, &mode)?;
         let left_schema = left.schema();
         let right_schema = right.schema();
         let (join_schema, column_indices) =
@@ -163,23 +211,116 @@ impl AsOfJoinExec {
             join_schema,
             column_indices,
             projection,
+            mode,
             metrics: ExecutionPlanMetricsSet::new(),
             left_ordering,
             right_ordering,
-            right_fut: Default::default(),
             cache,
         })
+    }
+
+    /// Chooses the execution mode of this join, [`AsOfJoinMode::Broadcast`] or
+    /// [`AsOfJoinMode::Partitioned`], and returns the join in that mode.
+    ///
+    /// # When the mode is chosen
+    ///
+    /// This method is called once, during initial physical planning, and the
+    /// mode does not change afterwards.
+    ///
+    /// This is a simplification. A later optimizer rule can rewrite an input
+    /// so that the other mode would be better, for example by making the right
+    /// side small enough to favor broadcast. Such cases are ignored for now.
+    ///
+    /// # How the mode is chosen
+    ///
+    /// The first rule that applies decides:
+    ///
+    /// 1. No equality keys: broadcast, because there is nothing to partition
+    ///    on.
+    /// 2. `datafusion.optimizer.asof_join_mode` is `broadcast` or
+    ///    `partitioned`: that mode. Use it when rule 3 chooses badly, for
+    ///    example when a few keys hold most of the rows.
+    /// 3. `auto`: broadcast if any of these holds, otherwise partitioned.
+    ///    Unknown statistics never choose broadcast.
+    ///    - The right input is below configured threshold.
+    ///    - `repartition_joins` is off or `target_partitions` is 1.
+    ///
+    /// Examples for `ON l.symbol = r.symbol` with `auto` and 8 target
+    /// partitions:
+    ///
+    /// ```text
+    /// right input has 1K rows    -> Broadcast
+    /// right input has 50M rows   -> Partitioned
+    /// ```
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn choose_partition_mode(
+        mut self,
+        config: &ConfigOptions,
+        statistics: &StatisticsContext,
+    ) -> Result<Self> {
+        self.mode = match config.optimizer.asof_join_mode {
+            // Without equality keys there is nothing to partition on.
+            _ if self.on.is_empty() => ExecutionMode::broadcast(),
+            AsOfJoinMode::Auto => self.choose_auto_mode(config, statistics)?,
+            AsOfJoinMode::Broadcast => ExecutionMode::broadcast(),
+            AsOfJoinMode::Partitioned => ExecutionMode::Partitioned,
+        };
+        Ok(self)
+    }
+
+    /// Chooses the mode for `auto`, for a join that has equality keys. See
+    /// [`Self::choose_partition_mode`] for the heuristic.
+    fn choose_auto_mode(
+        &self,
+        config: &ConfigOptions,
+        statistics: &StatisticsContext,
+    ) -> Result<ExecutionMode> {
+        let optimizer = &config.optimizer;
+        if config.execution.target_partitions <= 1 || !optimizer.repartition_joins {
+            return Ok(ExecutionMode::broadcast());
+        }
+
+        let right_stats =
+            statistics.compute(self.right.as_ref(), &StatisticsArgs::new())?;
+        let right_is_small = match right_stats.total_byte_size.get_value() {
+            Some(bytes) => *bytes < optimizer.asof_join_broadcast_threshold,
+            None => right_stats
+                .num_rows
+                .get_value()
+                .is_some_and(|rows| *rows < optimizer.asof_join_broadcast_threshold_rows),
+        };
+        Ok(if right_is_small {
+            ExecutionMode::broadcast()
+        } else {
+            ExecutionMode::Partitioned
+        })
+    }
+
+    /// The execution mode: [`AsOfJoinMode::Broadcast`] or
+    /// [`AsOfJoinMode::Partitioned`].
+    pub fn mode(&self) -> AsOfJoinMode {
+        match self.mode {
+            ExecutionMode::Broadcast(_) => AsOfJoinMode::Broadcast,
+            ExecutionMode::Partitioned => AsOfJoinMode::Partitioned,
+        }
     }
 
     /// Returns this join emitting only the columns in `projection`, in that order.
     /// The indices address the join's own schema, before any projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
-        Self::try_new(
+        Self::try_new_with_mode(
             Arc::clone(&self.left),
             Arc::clone(&self.right),
             self.on.clone(),
             self.match_condition.clone(),
             projection,
+            self.mode.fresh(),
         )
     }
 
@@ -225,11 +366,12 @@ impl AsOfJoinExec {
         ))
     }
 
-    /// Each left partition gets its own replay of the shared right input.
+    /// Streams the matching right partition or replays the shared right input.
     fn execute_right(
         &self,
+        partition: usize,
         context: &Arc<TaskContext>,
-        metrics: &AsOfJoinMetrics,
+        elapsed_compute: &Time,
     ) -> Result<EvaluatedBatchStream> {
         let evaluate = |input| {
             evaluate_stream(
@@ -237,26 +379,45 @@ impl AsOfJoinExec {
                 JoinSide::Right,
                 self.on.iter().map(|(_, right)| right),
                 &self.match_condition.right,
-                metrics.baseline.elapsed_compute(),
+                elapsed_compute,
             )
         };
         let right_partitions = self.right.output_partitioning().partition_count();
-        assert_eq_or_internal_err!(
-            right_partitions,
-            1,
-            "AsOfJoinExec requires one right partition, found {right_partitions}"
-        );
-        let right_fut = self.right_fut.try_once(|| {
-            let right = self.right.execute(0, Arc::clone(context))?;
-            let reservation =
-                MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
-            Ok(BroadcastRightInput::collect(
-                evaluate(right),
-                reservation,
-                metrics.build_mem_used.clone(),
-            ))
-        })?;
-        Ok(BroadcastRightInput::replay(right_fut))
+        match &self.mode {
+            ExecutionMode::Partitioned => {
+                let left_partitions = self.left.output_partitioning().partition_count();
+                assert_eq_or_internal_err!(
+                    left_partitions,
+                    right_partitions,
+                    "Partitioned AsOfJoinExec requires as many right partitions as left partitions, found {right_partitions} and {left_partitions}"
+                );
+                // The processor reads the left input first. Start the right input
+                // now, so that its sort runs at the same time as the left sort
+                // instead of after it.
+                let right = self.right.execute(partition, Arc::clone(context))?;
+                Ok(evaluate(spawn_buffered(right, 1)))
+            }
+            ExecutionMode::Broadcast(right_fut) => {
+                assert_eq_or_internal_err!(
+                    right_partitions,
+                    1,
+                    "AsOfJoinExec requires one right partition, found {right_partitions}"
+                );
+                let input = right_fut.try_once(|| {
+                    let right = self.right.execute(0, Arc::clone(context))?;
+                    let reservation = MemoryConsumer::new("AsOfJoinInput")
+                        .register(context.memory_pool());
+                    let build_mem_used = MetricBuilder::new(&self.metrics)
+                        .peak_memory_usage("build_mem_used", partition);
+                    Ok(BroadcastRightInput::collect(
+                        evaluate(right),
+                        reservation,
+                        build_mem_used,
+                    ))
+                })?;
+                Ok(BroadcastRightInput::replay(input))
+            }
+        }
     }
 }
 
@@ -303,13 +464,15 @@ impl DisplayAs for AsOfJoinExec {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 f,
-                "{}: on=[{}], match=[{}]{}",
+                "{}: mode={:?}, on=[{}], match=[{}]{}",
                 Self::static_name(),
+                self.mode(),
                 on,
                 match_condition,
                 projection
             ),
             DisplayFormatType::TreeRender => {
+                writeln!(f, "mode={:?}", self.mode())?;
                 writeln!(f, "on={on}")?;
                 writeln!(f, "match={match_condition}")
             }
@@ -331,6 +494,13 @@ impl ExecutionPlan for AsOfJoinExec {
     }
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        if matches!(self.mode, ExecutionMode::Partitioned) {
+            let (left_keys, right_keys) = self.on.iter().cloned().unzip();
+            return InputDistributionRequirements::co_partitioned(vec![
+                Distribution::KeyPartitioned(left_keys),
+                Distribution::KeyPartitioned(right_keys),
+            ]);
+        }
         // Every left partition scans the complete broadcast right input, so
         // equality keys do not require the inputs to be co-partitioned.
         // `UnspecifiedDistribution` imposes no layout requirement; because this
@@ -397,18 +567,19 @@ impl ExecutionPlan for AsOfJoinExec {
                 join_schema: Arc::clone(&self.join_schema),
                 column_indices: self.column_indices.clone(),
                 projection: self.projection.clone(),
+                mode: self.mode.fresh(),
                 metrics: ExecutionPlanMetricsSet::new(),
                 left_ordering: self.left_ordering.clone(),
                 right_ordering: self.right_ordering.clone(),
-                right_fut: Default::default(),
                 cache: Arc::clone(&self.cache),
             })),
-            ChildrenPropertiesMode::Recompute => Ok(Arc::new(Self::try_new(
+            ChildrenPropertiesMode::Recompute => Ok(Arc::new(Self::try_new_with_mode(
                 left,
                 right,
                 self.on.clone(),
                 self.match_condition.clone(),
                 self.projection.as_deref().map(<[usize]>::to_vec),
+                self.mode.fresh(),
             )?)),
         }
     }
@@ -438,15 +609,16 @@ impl ExecutionPlan for AsOfJoinExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
+        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let elapsed_compute = metrics.elapsed_compute();
         let left = evaluate_stream(
             self.left.execute(partition, Arc::clone(&context))?,
             JoinSide::Left,
             self.on.iter().map(|(left, _)| left),
             &self.match_condition.left,
-            metrics.baseline.elapsed_compute(),
+            elapsed_compute,
         );
-        let right = self.execute_right(&context, &metrics)?;
+        let right = self.execute_right(partition, &context, elapsed_compute)?;
         let schema = self.schema();
         let column_indices = match self.projection.as_ref() {
             Some(projection) => projection
@@ -527,6 +699,7 @@ impl ExecutionPlan for AsOfJoinExec {
             on,
             match_condition,
             projection,
+            mode,
             // derived from the children's schemas by `try_new` on decode
             join_schema: _,
             // derived from the children's schemas by `try_new` on decode
@@ -537,8 +710,6 @@ impl ExecutionPlan for AsOfJoinExec {
             left_ordering: _,
             // recomputed from `on` and `match_condition.op` by `try_new`
             right_ordering: _,
-            // right input collected at execution time, not part of the plan
-            right_fut: _,
             // recomputed by `try_new` on decode
             cache: _,
         } = self;
@@ -576,6 +747,15 @@ impl ExecutionPlan for AsOfJoinExec {
                         left_match_expr: Some(ctx.encode_expr(&match_condition.left)?),
                         right_match_expr: Some(ctx.encode_expr(&match_condition.right)?),
                         match_operator: match_operator.into(),
+                        mode: match mode {
+                            ExecutionMode::Partitioned => {
+                                protobuf::AsOfJoinMode::Partitioned
+                            }
+                            ExecutionMode::Broadcast(_) => {
+                                protobuf::AsOfJoinMode::Broadcast
+                            }
+                        }
+                        .into(),
                         // Proto3 `repeated` cannot distinguish `None` from
                         // `Some(vec![])`; preserve the empty projection with
                         // the invalid column-index sentinel used by hash join.
@@ -617,6 +797,7 @@ impl AsOfJoinExec {
             right_match_expr,
             match_operator,
             projection,
+            mode,
         } = &**asof_join;
 
         let left = ctx.decode_required_child(left.as_deref(), "AsOfJoinExec", "left")?;
@@ -678,23 +859,38 @@ impl AsOfJoinExec {
             indices => Some(indices.iter().map(|index| *index as usize).collect()),
         };
 
-        Ok(Arc::new(Self::try_new(
+        let mode = match protobuf::AsOfJoinMode::try_from(*mode).map_err(|_| {
+            datafusion_common::internal_datafusion_err!(
+                "AsOfJoinExec: unknown AsOfJoinMode {}",
+                mode
+            )
+        })? {
+            protobuf::AsOfJoinMode::Broadcast => ExecutionMode::broadcast(),
+            protobuf::AsOfJoinMode::Partitioned => ExecutionMode::Partitioned,
+        };
+
+        Ok(Arc::new(Self::try_new_with_mode(
             left,
             right,
             on,
             AsOfMatchExpr::new(left_match, op, right_match),
             projection,
+            mode,
         )?))
     }
 }
 
-/// Validates all invariants required by the forward-only ASOF state machine.
+/// Validates the execution mode and expressions of an ASOF join.
 fn validate_asof_join(
     left: &dyn ExecutionPlan,
     right: &dyn ExecutionPlan,
     on: &JoinOn,
     match_condition: &AsOfMatchExpr,
+    mode: &ExecutionMode,
 ) -> Result<()> {
+    if matches!(mode, ExecutionMode::Partitioned) && on.is_empty() {
+        return plan_err!("Partitioned AsOfJoinExec requires at least one equality key");
+    }
     if !matches!(
         match_condition.op,
         Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq

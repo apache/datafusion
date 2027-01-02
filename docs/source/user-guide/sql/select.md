@@ -420,11 +420,14 @@ a `USING` clause, divides rows into equality groups before the ordered match.
 An unqualified `USING` key appears once in wildcard output, while both qualified
 input keys remain addressable.
 
-Without equality keys, all rows belong to one group. The initial execution
-strategy collects one ordered right partition and shares it across every left
-partition, so output partitioning follows the left input. The complete right
-input must fit in memory and may be scanned once per left partition; spilling
-and repartitioned ASOF execution are not yet supported.
+Without equality keys, all rows belong to one group.
+
+An ASOF join runs in `broadcast` or `partitioned` mode, and output partitioning
+follows the left input in both. In `broadcast` mode the complete right input
+must fit in memory, because spilling is not yet supported. See
+`datafusion.optimizer.asof_join_mode` in the
+[configuration settings](../configs.md) for what each mode does and how one is
+chosen.
 
 A `NULL` in either ordered expression or in any equality key does not match.
 Both inputs must be bounded. If multiple right rows have the same equality keys

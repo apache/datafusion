@@ -313,7 +313,7 @@ logical_plan
 07)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)FilterExec: val@1 != a6
-02)--AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+02)--AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 03)----SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[false]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 05)----SortExec: expr=[grp@0 ASC, ts@1 ASC], preserve_partitioning=[false]
@@ -335,7 +335,7 @@ logical_plan
 05)----SubqueryAlias: r
 06)------TableScan: asof_right projection=[grp, ts]
 physical_plan
-01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0]
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0]
 02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[false]
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 04)--SortExec: expr=[grp@0 ASC, ts@1 ASC], preserve_partitioning=[false]
@@ -457,7 +457,7 @@ logical_plan
 07)------Projection: column1 AS grp, column2 AS ts, column3 AS payload
 08)--------Values: (Int64(5), Int64(9), Int64(90))
 physical_plan
-01)AsOfJoinExec: on=[(CAST(grp AS Int64) = grp)], match=[CAST(ts AS Int64) >= ts], projection=[id@0, payload@5]
+01)AsOfJoinExec: mode=Broadcast, on=[(CAST(grp AS Int64) = grp)], match=[CAST(ts AS Int64) >= ts], projection=[id@0, payload@5]
 02)--SortExec: expr=[CAST(grp@1 AS Int64) ASC, CAST(ts@2 AS Int64) ASC], preserve_partitioning=[false]
 03)----ProjectionExec: expr=[column1@0 as id, column2@1 as grp, column3@2 as ts]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
@@ -493,7 +493,7 @@ logical_plan
 05)----SubqueryAlias: r
 06)------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
-01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[false]
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 04)--SortExec: expr=[grp@0 ASC, ts@1 ASC], preserve_partitioning=[false]
@@ -520,7 +520,7 @@ logical_plan
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)FilterExec: val@1 != a2 AND id@0 != character_length(val@1)
-02)--AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+02)--AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 03)----SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[true]
 04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 05)--------FilterExec: id@0 > 1
@@ -577,7 +577,7 @@ logical_plan
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
 01)FilterExec: CAST(id@0 AS Float64) + random() > 0
-02)--AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+02)--AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 03)----SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[true]
 04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 05)--------FilterExec: id@0 > 1
@@ -647,7 +647,7 @@ logical_plan
 07)------Filter: asof_right.grp = Utf8View("A")
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
-01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 02)--SortExec: expr=[ts@2 ASC], preserve_partitioning=[true]
 03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 04)------FilterExec: grp@1 = A
@@ -676,7 +676,7 @@ logical_plan
 07)------Filter: asof_right.grp = Utf8View("A") OR asof_right.grp = Utf8View("B") OR asof_right.grp > Utf8View("C")
 08)--------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
-01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[true]
 03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 04)------FilterExec: grp@1 = A OR grp@1 = B OR grp@1 > C
@@ -704,7 +704,7 @@ logical_plan
 06)----SubqueryAlias: r
 07)------TableScan: asof_right projection=[grp, ts, val]
 physical_plan
-01)AsOfJoinExec: on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
 02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[true]
 03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 04)------FilterExec: grp@1 = A OR id@0 = 4
@@ -975,3 +975,482 @@ DROP TABLE asof_dec_left;
 
 statement ok
 DROP TABLE asof_dec_right;
+
+# Execution modes. The mode is chosen from the equality keys, `asof_join_mode`
+# and the size of the right input. The plans above cover one case: with `auto`,
+# a right input below `asof_join_broadcast_threshold` is broadcast. The plans
+# below cover the others.
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+# Without equality keys there is nothing to partition on, so even
+# `partitioned` runs as broadcast.
+statement ok
+SET datafusion.optimizer.asof_join_mode = partitioned;
+
+query TT
+EXPLAIN SELECT l.id, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts);
+----
+physical_plan
+01)AsOfJoinExec: mode=Broadcast, on=[], match=[ts >= ts], projection=[id@0, val@3]
+02)--SortExec: expr=[ts@1 ASC], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--SortExec: expr=[ts@0 ASC], preserve_partitioning=[false]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# `partitioned` is followed for a right input that `auto` broadcasts.
+query TT
+EXPLAIN SELECT l.id, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Partitioned, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--SortExec: expr=[grp@0 ASC, ts@1 ASC], preserve_partitioning=[false]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.asof_join_mode;
+
+# `auto` partitions a right input whose byte size is not below
+# `asof_join_broadcast_threshold`.
+statement ok
+SET datafusion.optimizer.asof_join_broadcast_threshold = 0;
+
+query TT
+EXPLAIN SELECT l.id, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Partitioned, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, val@5]
+02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)--SortExec: expr=[grp@0 ASC, ts@1 ASC], preserve_partitioning=[false]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.asof_join_broadcast_threshold;
+
+# `auto` partitions a right input of unknown byte size and row count. Both
+# inputs are repartitioned on the equality keys.
+statement ok
+CREATE VIEW asof_mode_left AS SELECT value AS id, value % 10 AS grp FROM range(100);
+
+statement ok
+CREATE VIEW asof_mode_right AS SELECT value * 3 AS id, value % 10 AS grp FROM range(100);
+
+query TT
+EXPLAIN SELECT l.id, r.id
+FROM asof_mode_left l
+ASOF JOIN asof_mode_right r
+MATCH_CONDITION (l.id > r.id)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Partitioned, on=[(grp = grp)], match=[id > id], projection=[id@0, id@2]
+02)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+03)----RepartitionExec: partitioning=Hash([grp@1], 4), input_partitions=4
+04)------ProjectionExec: expr=[value@0 as id, value@0 % 10 as grp]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+07)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+08)----RepartitionExec: partitioning=Hash([grp@1], 4), input_partitions=4
+09)------ProjectionExec: expr=[value@0 * 3 as id, value@0 % 10 as grp]
+10)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+11)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+
+query II
+SELECT l.id, r.id
+FROM asof_mode_left l
+ASOF JOIN asof_mode_right r
+MATCH_CONDITION (l.id > r.id)
+ON l.grp = r.grp
+WHERE l.id < 2 OR l.id >= 98
+ORDER BY l.id;
+----
+0 NULL
+1 NULL
+98 84
+99 87
+
+# `broadcast` is followed for a right input that `auto` partitions.
+statement ok
+SET datafusion.optimizer.asof_join_mode = broadcast;
+
+query TT
+EXPLAIN SELECT l.id, r.id
+FROM asof_mode_left l
+ASOF JOIN asof_mode_right r
+MATCH_CONDITION (l.id > r.id)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[id > id], projection=[id@0, id@2]
+02)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[value@0 as id, value@0 % 10 as grp]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+06)--SortPreservingMergeExec: [grp@1 ASC, id@0 ASC]
+07)----SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+08)------ProjectionExec: expr=[value@0 * 3 as id, value@0 % 10 as grp]
+09)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+
+statement ok
+RESET datafusion.optimizer.asof_join_mode;
+
+# `auto` broadcasts when joins are not repartitioned.
+statement ok
+SET datafusion.optimizer.repartition_joins = false;
+
+query TT
+EXPLAIN SELECT l.id, r.id
+FROM asof_mode_left l
+ASOF JOIN asof_mode_right r
+MATCH_CONDITION (l.id > r.id)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[id > id], projection=[id@0, id@2]
+02)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[value@0 as id, value@0 % 10 as grp]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+06)--SortPreservingMergeExec: [grp@1 ASC, id@0 ASC]
+07)----SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+08)------ProjectionExec: expr=[value@0 * 3 as id, value@0 % 10 as grp]
+09)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+
+statement ok
+RESET datafusion.optimizer.repartition_joins;
+
+# `auto` broadcasts when there is one target partition.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+query TT
+EXPLAIN SELECT l.id, r.id
+FROM asof_mode_left l
+ASOF JOIN asof_mode_right r
+MATCH_CONDITION (l.id > r.id)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = grp)], match=[id > id], projection=[id@0, id@2]
+02)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[false]
+03)----ProjectionExec: expr=[value@0 as id, value@0 % 10 as grp]
+04)------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+05)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[false]
+06)----ProjectionExec: expr=[value@0 * 3 as id, value@0 % 10 as grp]
+07)------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+# When the byte size of the right input is unknown, `auto` compares its row
+# count with `asof_join_broadcast_threshold_rows`. The right input below has
+# at most 50 rows, which is below the default threshold.
+query TT
+EXPLAIN SELECT l.id, r.value
+FROM asof_mode_left l
+ASOF JOIN (SELECT * FROM range(100) LIMIT 50) r
+MATCH_CONDITION (l.id >= r.value)
+ON l.grp = r.value;
+----
+physical_plan
+01)AsOfJoinExec: mode=Broadcast, on=[(grp = value)], match=[id >= value], projection=[id@0, value@2]
+02)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[value@0 as id, value@0 % 10 as grp]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+06)--GlobalLimitExec: skip=0, fetch=50
+07)----LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+
+# 50 rows are not below a threshold of 50.
+statement ok
+SET datafusion.optimizer.asof_join_broadcast_threshold_rows = 50;
+
+query TT
+EXPLAIN SELECT l.id, r.value
+FROM asof_mode_left l
+ASOF JOIN (SELECT * FROM range(100) LIMIT 50) r
+MATCH_CONDITION (l.id >= r.value)
+ON l.grp = r.value;
+----
+physical_plan
+01)AsOfJoinExec: mode=Partitioned, on=[(grp = value)], match=[id >= value], projection=[id@0, value@2]
+02)--SortExec: expr=[grp@1 ASC, id@0 ASC], preserve_partitioning=[true]
+03)----RepartitionExec: partitioning=Hash([grp@1], 4), input_partitions=4
+04)------ProjectionExec: expr=[value@0 as id, value@0 % 10 as grp]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+07)--RepartitionExec: partitioning=Hash([value@0], 4), input_partitions=1, maintains_sort_order=true
+08)----GlobalLimitExec: skip=0, fetch=50
+09)------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=100, batch_size=8192]
+
+statement ok
+RESET datafusion.optimizer.asof_join_broadcast_threshold_rows;
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+statement ok
+DROP VIEW asof_mode_left;
+
+statement ok
+DROP VIEW asof_mode_right;
+
+# Results in partitioned mode. The plans above show when the mode is chosen;
+# these queries check what it returns once both inputs are hash repartitioned.
+statement ok
+SET datafusion.optimizer.asof_join_mode = partitioned;
+
+# A small batch size makes the optimizer repartition even the 7-row tables,
+# and makes each partition join several batches.
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT l.id, l.ts, r.ts, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.grp = r.grp;
+----
+physical_plan
+01)AsOfJoinExec: mode=Partitioned, on=[(grp = grp)], match=[ts >= ts], projection=[id@0, ts@2, ts@4, val@5]
+02)--SortExec: expr=[grp@1 ASC, ts@2 ASC], preserve_partitioning=[true]
+03)----RepartitionExec: partitioning=Hash([grp@1], 4), input_partitions=1
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)--SortExec: expr=[grp@0 ASC, ts@1 ASC], preserve_partitioning=[true]
+06)----RepartitionExec: partitioning=Hash([grp@0], 4), input_partitions=1
+07)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+# The four queries at the top of this file return the same rows as in
+# broadcast mode. They cover NULL equality keys and NULL match keys on both
+# sides, and partitions that hold no group.
+query IPPT
+SELECT l.id, l.ts, r.ts, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.grp = r.grp
+ORDER BY l.id;
+----
+1 2024-01-01T09:00:01 NULL NULL
+2 2024-01-01T09:00:04 2024-01-01T09:00:04 a4
+3 2024-01-01T09:00:07 2024-01-01T09:00:06 a6
+4 2024-01-01T09:00:02 2024-01-01T09:00:01 b1
+5 2024-01-01T09:00:08 2024-01-01T09:00:06 b6
+6 2024-01-01T09:00:03 NULL NULL
+7 NULL NULL NULL
+
+query IPPT
+SELECT l.id, l.ts, r.ts, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts > r.ts)
+ON l.grp = r.grp
+ORDER BY l.id;
+----
+1 2024-01-01T09:00:01 NULL NULL
+2 2024-01-01T09:00:04 2024-01-01T09:00:02 a2
+3 2024-01-01T09:00:07 2024-01-01T09:00:06 a6
+4 2024-01-01T09:00:02 2024-01-01T09:00:01 b1
+5 2024-01-01T09:00:08 2024-01-01T09:00:06 b6
+6 2024-01-01T09:00:03 NULL NULL
+7 NULL NULL NULL
+
+query IPPT
+SELECT l.id, l.ts, r.ts, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts <= r.ts)
+ON l.grp = r.grp
+ORDER BY l.id;
+----
+1 2024-01-01T09:00:01 2024-01-01T09:00:02 a2
+2 2024-01-01T09:00:04 2024-01-01T09:00:04 a4
+3 2024-01-01T09:00:07 NULL NULL
+4 2024-01-01T09:00:02 2024-01-01T09:00:06 b6
+5 2024-01-01T09:00:08 NULL NULL
+6 2024-01-01T09:00:03 NULL NULL
+7 NULL NULL NULL
+
+query IPPT
+SELECT l.id, l.ts, r.ts, r.val
+FROM asof_left l
+ASOF JOIN asof_right r
+MATCH_CONDITION (l.ts < r.ts)
+ON l.grp = r.grp
+ORDER BY l.id;
+----
+1 2024-01-01T09:00:01 2024-01-01T09:00:02 a2
+2 2024-01-01T09:00:04 2024-01-01T09:00:06 a6
+3 2024-01-01T09:00:07 NULL NULL
+4 2024-01-01T09:00:02 2024-01-01T09:00:06 b6
+5 2024-01-01T09:00:08 NULL NULL
+6 2024-01-01T09:00:03 NULL NULL
+7 NULL NULL NULL
+
+# Larger inputs with two equality keys, where each partition holds several
+# groups and joins many batches. `k1` is INT on the left and BIGINT on the
+# right, so the left input is repartitioned on a cast. Group `k1 = 0` is only
+# in the left input and group `k1 = 13` only in the right one. Both inputs
+# have NULL equality keys and NULL match keys.
+statement ok
+SET datafusion.execution.batch_size = 32;
+
+statement ok
+CREATE VIEW asof_part_left AS
+SELECT value AS id,
+       CASE WHEN value % 23 = 0 THEN NULL ELSE CAST(value % 13 AS INT) END AS k1,
+       CASE WHEN value % 29 = 0 THEN NULL ELSE value % 2 END AS k2,
+       CASE WHEN value % 31 = 0 THEN NULL ELSE (value * 7) % 500 END AS ts
+FROM range(1000);
+
+statement ok
+CREATE VIEW asof_part_right AS
+SELECT CASE WHEN value % 37 = 0 THEN NULL ELSE value % 13 + 1 END AS k1,
+       CASE WHEN value % 41 = 0 THEN NULL ELSE value % 2 END AS k2,
+       CASE WHEN value % 43 = 0 THEN NULL ELSE (value * 11) % 500 END AS ts
+FROM range(3000);
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT l.id, r.ts
+FROM asof_part_left l
+ASOF JOIN asof_part_right r
+MATCH_CONDITION (l.ts >= r.ts)
+ON l.k1 = r.k1 AND l.k2 = r.k2;
+----
+physical_plan
+01)AsOfJoinExec: mode=Partitioned, on=[(CAST(k1 AS Int64) = k1), (k2 = k2)], match=[ts >= ts], projection=[id@0, ts@6]
+02)--SortExec: expr=[CAST(k1@1 AS Int64) ASC, k2@2 ASC, ts@3 ASC], preserve_partitioning=[true]
+03)----RepartitionExec: partitioning=Hash([CAST(k1@1 AS Int64), k2@2], 4), input_partitions=4
+04)------ProjectionExec: expr=[value@0 as id, CASE WHEN value@0 % 23 = 0 THEN NULL ELSE CAST(value@0 % 13 AS Int32) END as k1, CASE WHEN value@0 % 29 = 0 THEN NULL ELSE value@0 % 2 END as k2, CASE WHEN value@0 % 31 = 0 THEN NULL ELSE value@0 * 7 % 500 END as ts]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=1000, batch_size=32]
+07)--SortExec: expr=[k1@0 ASC, k2@1 ASC, ts@2 ASC], preserve_partitioning=[true]
+08)----RepartitionExec: partitioning=Hash([k1@0, k2@1], 4), input_partitions=4
+09)------ProjectionExec: expr=[CASE WHEN value@0 % 37 = 0 THEN NULL ELSE value@0 % 13 + 1 END as k1, CASE WHEN value@0 % 41 = 0 THEN NULL ELSE value@0 % 2 END as k2, CASE WHEN value@0 % 43 = 0 THEN NULL ELSE value@0 * 11 % 500 END as ts]
+10)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+11)----------LazyMemoryExec: partitions=1, batch_generators=[range: start=0, end=3000, batch_size=32]
+
+statement ok
+RESET datafusion.explain.physical_plan_only;
+
+# Each query below compares the ASOF join with the same join written without
+# ASOF: a left join on the equality keys and the match condition, keeping the
+# closest right `ts` for each left row. It returns the number of left rows on
+# which the two agree, which must be all 1000, and how many of them matched.
+query II
+WITH asof AS (
+  SELECT l.id, r.ts AS right_ts
+  FROM asof_part_left l
+  ASOF JOIN asof_part_right r
+  MATCH_CONDITION (l.ts >= r.ts)
+  ON l.k1 = r.k1 AND l.k2 = r.k2
+), expected AS (
+  SELECT l.id, max(r.ts) AS right_ts
+  FROM asof_part_left l
+  LEFT JOIN asof_part_right r
+  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.ts >= r.ts
+  GROUP BY l.id
+)
+SELECT count(*), count(asof.right_ts)
+FROM asof JOIN expected ON asof.id = expected.id
+WHERE asof.right_ts IS NOT DISTINCT FROM expected.right_ts;
+----
+1000 808
+
+query II
+WITH asof AS (
+  SELECT l.id, r.ts AS right_ts
+  FROM asof_part_left l
+  ASOF JOIN asof_part_right r
+  MATCH_CONDITION (l.ts > r.ts)
+  ON l.k1 = r.k1 AND l.k2 = r.k2
+), expected AS (
+  SELECT l.id, max(r.ts) AS right_ts
+  FROM asof_part_left l
+  LEFT JOIN asof_part_right r
+  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.ts > r.ts
+  GROUP BY l.id
+)
+SELECT count(*), count(asof.right_ts)
+FROM asof JOIN expected ON asof.id = expected.id
+WHERE asof.right_ts IS NOT DISTINCT FROM expected.right_ts;
+----
+1000 799
+
+query II
+WITH asof AS (
+  SELECT l.id, r.ts AS right_ts
+  FROM asof_part_left l
+  ASOF JOIN asof_part_right r
+  MATCH_CONDITION (l.ts <= r.ts)
+  ON l.k1 = r.k1 AND l.k2 = r.k2
+), expected AS (
+  SELECT l.id, min(r.ts) AS right_ts
+  FROM asof_part_left l
+  LEFT JOIN asof_part_right r
+  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.ts <= r.ts
+  GROUP BY l.id
+)
+SELECT count(*), count(asof.right_ts)
+FROM asof JOIN expected ON asof.id = expected.id
+WHERE asof.right_ts IS NOT DISTINCT FROM expected.right_ts;
+----
+1000 809
+
+query II
+WITH asof AS (
+  SELECT l.id, r.ts AS right_ts
+  FROM asof_part_left l
+  ASOF JOIN asof_part_right r
+  MATCH_CONDITION (l.ts < r.ts)
+  ON l.k1 = r.k1 AND l.k2 = r.k2
+), expected AS (
+  SELECT l.id, min(r.ts) AS right_ts
+  FROM asof_part_left l
+  LEFT JOIN asof_part_right r
+  ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.ts < r.ts
+  GROUP BY l.id
+)
+SELECT count(*), count(asof.right_ts)
+FROM asof JOIN expected ON asof.id = expected.id
+WHERE asof.right_ts IS NOT DISTINCT FROM expected.right_ts;
+----
+1000 800
+
+statement ok
+DROP VIEW asof_part_left;
+
+statement ok
+DROP VIEW asof_part_right;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+RESET datafusion.optimizer.asof_join_mode;
