@@ -256,6 +256,7 @@ mod tests {
         LimitEffect, PartitionEvaluator, Signature, WindowFrameBound, WindowFrameUnits,
         WindowUDF, WindowUDFImpl,
     };
+    use datafusion_functions_window::lead_lag::{lag_udwf, lead_udwf};
     use datafusion_functions_window::row_number::{RowNumber, row_number_udwf};
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{BinaryExpr, Column, col, lit};
@@ -938,5 +939,80 @@ mod tests {
                 SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
                   PlaceholderRowExec
         "#);
+    }
+
+    /// `ROWS BETWEEN CURRENT ROW AND CURRENT ROW`, so frame lookahead is zero
+    /// and any `TopK` fetch above the limit comes from the function itself.
+    fn shift_limit_plan(udwf: &Arc<WindowUDF>, name: &str, reversed: bool) -> String {
+        let input: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(schema()));
+        let ordering = ordered_by_a(&input).unwrap();
+        let sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(ordering.clone(), input).with_preserve_partitioning(true),
+        );
+        let schema = sort.schema();
+        let mut func = create_udwf_window_expr(
+            udwf,
+            &[col("a", &schema).unwrap()],
+            &schema,
+            name.to_string(),
+            false,
+        )
+        .unwrap();
+        if reversed {
+            func = func.reverse_expr().unwrap();
+        }
+        let window_expr = Arc::new(StandardWindowExpr::new(
+            func,
+            &[],
+            ordering.as_ref(),
+            Arc::new(WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::CurrentRow,
+            )),
+        ));
+        let window = Arc::new(
+            BoundedWindowAggExec::try_new(
+                vec![window_expr],
+                sort,
+                InputOrderMode::Sorted,
+                true,
+            )
+            .unwrap(),
+        );
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(window, 0, Some(3)));
+        plan_str(optimize(plan).as_ref())
+    }
+
+    #[test]
+    fn reversed_lag_grows_the_limit_by_its_offset() {
+        let plan = shift_limit_plan(&lag_udwf(), "lag", true);
+        assert!(
+            plan.contains("TopK(fetch=4)"),
+            "reversed lag reads one row ahead of the limit, plan:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn reversed_lead_does_not_read_ahead() {
+        let plan = shift_limit_plan(&lead_udwf(), "lead", true);
+        assert!(
+            plan.contains("TopK(fetch=3)"),
+            "reversed lead reads backward, plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TopK(fetch=4)"),
+            "reversed lead must not keep an extra row, plan:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn forward_lag_does_not_read_ahead() {
+        let plan = shift_limit_plan(&lag_udwf(), "lag", false);
+        assert!(
+            plan.contains("TopK(fetch=3)"),
+            "lag reads backward, plan:\n{plan}"
+        );
     }
 }

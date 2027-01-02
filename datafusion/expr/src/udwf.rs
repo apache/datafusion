@@ -445,6 +445,19 @@ pub trait WindowUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     fn limit_effect(&self, _args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         LimitEffect::Unknown
     }
+
+    /// [`Self::limit_effect`] when the window may run on input ordered opposite
+    /// its `ORDER BY`.
+    ///
+    /// `reversed` is how `lag` comes to read rows that follow the current one
+    /// in the input. The default ignores it.
+    fn limit_effect_with_order(
+        &self,
+        args: &[Arc<dyn PhysicalExpr>],
+        _reversed: bool,
+    ) -> LimitEffect {
+        self.limit_effect(args)
+    }
 }
 
 impl dyn WindowUDFImpl {
@@ -592,6 +605,14 @@ impl WindowUDFImpl for AliasedWindowUDFImpl {
 
     fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         self.inner.limit_effect(args)
+    }
+
+    fn limit_effect_with_order(
+        &self,
+        args: &[Arc<dyn PhysicalExpr>],
+        reversed: bool,
+    ) -> LimitEffect {
+        self.inner.limit_effect_with_order(args, reversed)
     }
 }
 
