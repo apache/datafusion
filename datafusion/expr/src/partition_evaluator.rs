@@ -6,10 +6,19 @@
 
 use arrow::array::ArrayRef;
 use datafusion_common::{Result, ScalarValue, exec_err, not_impl_err};
+use itertools::process_results;
 use std::fmt::Debug;
 use std::ops::Range;
 
 use crate::window_state::WindowAggState;
+
+/// Uses a trait object to avoid monomorphizing [`ScalarValue::iter_to_array`]
+/// for each [`PartitionEvaluator`] implementation.
+fn collect_results(
+    results: &mut dyn Iterator<Item = Result<ScalarValue>>,
+) -> Result<ArrayRef> {
+    process_results(results, |results| ScalarValue::iter_to_array(results))?
+}
 
 /// Partition evaluator for Window Functions
 ///
@@ -163,10 +172,9 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
         // If user wants to implement more efficient version, this method should be overwritten
         // Default implementation may behave suboptimally (For instance `NumRowEvaluator` overwrites it)
         if !self.uses_window_frame() && self.supports_bounded_execution() {
-            let res = (0..num_rows)
-                .map(|idx| self.evaluate(values, &self.get_range(idx, num_rows)?))
-                .collect::<Result<Vec<_>>>()?;
-            ScalarValue::iter_to_array(res)
+            let mut results = (0..num_rows)
+                .map(|idx| self.evaluate(values, &self.get_range(idx, num_rows)?));
+            collect_results(&mut results)
         } else {
             not_impl_err!("evaluate_all is not implemented by default")
         }
@@ -214,11 +222,8 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
         if let [range] = ranges {
             return self.evaluate(values, range)?.to_array();
         }
-        let mut results = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            results.push(self.evaluate(values, range)?);
-        }
-        ScalarValue::iter_to_array(results)
+        let mut results = ranges.iter().map(|range| self.evaluate(values, range));
+        collect_results(&mut results)
     }
 
     /// Returns `true` if, until [`Self::memoize`] is called, the result of
