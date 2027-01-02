@@ -28,6 +28,7 @@ use datafusion_common::{
     Column, DataFusionError, ExprSchema, Result, ScalarValue, Spans, TableReference,
     not_impl_err, plan_datafusion_err, plan_err,
 };
+use datafusion_expr_common::casts::cast_preserves_nulls;
 use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
 use std::sync::Arc;
@@ -847,9 +848,11 @@ fn case_nullable(
             // For branches with a nullable 'then' expression, try to determine
             // if the 'then' expression is ever reachable in the situation where
             // it would evaluate to null.
+            // A volatile 'then' expression can have a different value in the 'when'
+            // expression, so it proves nothing there.
             let bounds = match predicate_bounds::evaluate_bounds(
                 w,
-                Some(unwrap_certainly_null_expr(t)),
+                (!t.is_volatile()).then(|| unwrap_certainly_null_expr(t, input_schema)),
                 input_schema,
             ) {
                 Err(e) => return Some(Err(e)),
@@ -890,13 +893,27 @@ fn case_nullable(
 }
 
 /// Returns the innermost [Expr] that is provably null if `expr` is null.
-fn unwrap_certainly_null_expr(expr: &Expr) -> &Expr {
+fn unwrap_certainly_null_expr<'a>(
+    expr: &'a Expr,
+    input_schema: &dyn ExprSchema,
+) -> &'a Expr {
     match expr {
-        Expr::Not(e) => unwrap_certainly_null_expr(e),
-        Expr::Negative(e) => unwrap_certainly_null_expr(e),
-        Expr::Cast(e) => unwrap_certainly_null_expr(e.expr.as_ref()),
+        Expr::Not(e) => unwrap_certainly_null_expr(e, input_schema),
+        Expr::Negative(e) => unwrap_certainly_null_expr(e, input_schema),
+        Expr::Cast(e) if is_null_preserving_cast(e, input_schema) => {
+            unwrap_certainly_null_expr(e.expr.as_ref(), input_schema)
+        }
         _ => expr,
     }
+}
+
+pub(crate) fn is_null_preserving_cast(
+    cast: &Cast,
+    input_schema: &dyn ExprSchema,
+) -> bool {
+    cast.expr
+        .get_type(input_schema)
+        .is_ok_and(|from| cast_preserves_nulls(&from, cast.field.data_type()))
 }
 
 /// Returns whether a scalar subquery may evaluate to NULL.

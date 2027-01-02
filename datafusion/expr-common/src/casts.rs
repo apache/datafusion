@@ -54,6 +54,42 @@ impl CastPredicatePreimage {
     }
 }
 
+/// Returns true if casting `from` to `to` returns a top-level NULL exactly for the
+/// inputs that are NULL.
+///
+/// This does not hold for casts between list and non-list types: casting a value to
+/// a list turns NULL into `[NULL]`, and casting a `FixedSizeList` of size 1 to a
+/// value returns its only element, which can be NULL in a list that is not.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn cast_preserves_nulls(from: &DataType, to: &DataType) -> bool {
+    if from.is_null() {
+        return true;
+    }
+    match (encoded_value_type(from), encoded_value_type(to)) {
+        (from, to) if from == to => true,
+        // A union has no top-level nulls, and extracting a type from it returns NULL
+        // for values of the other types
+        (DataType::Union(_, _), _) | (_, DataType::Union(_, _)) => false,
+        (DataType::FixedSizeList(_, 1), to) => to.is_list(),
+        (from, to) => from.is_list() || !to.is_list(),
+    }
+}
+
+/// Returns the type of the values that `data_type` encodes.
+fn encoded_value_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, value) => encoded_value_type(value),
+        DataType::RunEndEncoded(_, value) => encoded_value_type(value.data_type()),
+        _ => data_type,
+    }
+}
+
 /// Convert a literal [`ScalarValue`] to `target_type`, preserving the exact value.
 ///
 /// Returns `None` if the value cannot be represented in `target_type`

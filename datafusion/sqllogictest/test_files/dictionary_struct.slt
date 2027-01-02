@@ -150,6 +150,31 @@ Bob 2
 Alice 1
 Alice 1
 
+# Comparing a dictionary key that points to a null struct returns NULL
+query ??BB
+SELECT l.ds, r.ds, l.ds <> r.ds, l.ds = r.ds
+FROM dict_struct_nullable l CROSS JOIN (SELECT ds FROM dict_struct_nullable WHERE ds['id'] = 10) r;
+----
+{name: X, id: 10} {name: X, id: 10} false true
+NULL {name: X, id: 10} NULL NULL
+{name: Y, id: NULL} {name: X, id: 10} true false
+NULL {name: X, id: 10} NULL NULL
+NULL {name: X, id: 10} NULL NULL
+
+# CASE relies on that comparison to rule out a NULL result
+query ?
+SELECT CASE
+  WHEN l.ds <> r.ds THEN arrow_cast(l.ds, 'Struct("name": Utf8, "id": Int32)')
+  ELSE named_struct('name', 'else', 'id', arrow_cast(0, 'Int32'))
+END AS x
+FROM dict_struct_nullable l CROSS JOIN (SELECT ds FROM dict_struct_nullable WHERE ds['id'] = 10) r;
+----
+{name: else, id: 0}
+{name: else, id: 0}
+{name: Y, id: NULL}
+{name: else, id: 0}
+{name: else, id: 0}
+
 # Error: non-existent field
 statement error
 SELECT dict_struct['nonexistent'] FROM dict_struct_table;
