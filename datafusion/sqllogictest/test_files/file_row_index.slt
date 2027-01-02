@@ -307,8 +307,11 @@ LOCATION 'test_files/scratch/file_row_index/spm_table/';
 # sort defeats the logical leaf pushdown, so this reproduces at default settings
 # and exercises the physical split. Because the merge reassembles the global
 # order by `c`, `OFFSET/LIMIT` is deterministic, and the per-file marker travels
-# up unchanged. (`x` is dropped, so the split moves `c` to a new column index and
-# `rebuild_split` remaps the merge's ordering onto it.)
+# up unchanged. Here the inner query already projects away everything but `c`, so
+# `c` is the merge child's only column (index 0) and stays there when the marker
+# is appended after it: `rebuild_split`'s ordering remap is a no-op in this shape.
+# The case that actually moves the sort key, and so needs the remap, is the
+# `struct_sort` table below.
 query II
 SELECT r, c FROM (SELECT file_row_index() AS r, c FROM spm_two OFFSET 3 LIMIT 4) ORDER BY c
 ----
@@ -328,6 +331,37 @@ SELECT r FROM (SELECT file_row_index() AS r, c FROM spm_two OFFSET 3 LIMIT 4) OR
 2
 2
 3
+
+# Two pre-sorted files whose sort key `c` sits *after* a struct column `s`.
+statement ok
+COPY (SELECT named_struct('k', column1) AS s, column2 AS c FROM (VALUES (0, 0), (-2, 2), (-4, 4), (-6, 6), (-8, 8)) ORDER BY c)
+TO 'test_files/scratch/file_row_index/struct_sort/a.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT named_struct('k', column1) AS s, column2 AS c FROM (VALUES (-1, 1), (-3, 3), (-5, 5), (-7, 7), (-9, 9)) ORDER BY c)
+TO 'test_files/scratch/file_row_index/struct_sort/b.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE struct_sort(s struct<k int>, c int)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/file_row_index/struct_sort/'
+WITH ORDER (c ASC);
+
+# Pins `rebuild_split`'s ordering remap. `file_row_index()` forces the physical
+# split past the `SortPreservingMergeExec` (ordering `c@1`), and `get_field(s,
+# 'k')` is a second leaf that reads `s@0` only inside the leaf. The split drops
+# `s` from the passthrough and appends both leaves after `c`, so `c` moves from
+# column 1 to column 0. The merge's ordering must be remapped to `c@0`; without
+# the remap the split's `keeps_orderings` check fails, the split is declined, and
+# the query errors with "file_row_index() is source dependent". `k = -c`, so the
+# `get_field` value would sort opposite to `c` if the merge read the wrong column.
+query III
+SELECT fr, r, c FROM (SELECT file_row_index() AS fr, get_field(s, 'k') AS r, c FROM struct_sort OFFSET 3 LIMIT 4) ORDER BY c
+----
+1 -3 3
+2 -4 4
+2 -5 5
+3 -6 6
 
 # A `CoalescePartitionsExec` host across real file groups (no ordering): the
 # marker must reach the scan through it. Turning off the logical leaf pushdown
