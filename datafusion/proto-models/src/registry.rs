@@ -31,13 +31,82 @@ use std::sync::Arc;
 
 use datafusion_common::{Result, config_err};
 
+/// Identity of a registered decoder, used to distinguish an idempotent
+/// re-registration from a genuine name collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoderIdentity {
+    kind: DecoderIdentityKind,
+    type_name: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecoderIdentityKind {
+    /// Static Rust type identity (for stateless `FromProto` traits).
+    Type(TypeId),
+    /// Dynamic/stateful decoder scoped by concrete type and an explicit
+    /// discriminator (for example, an FFI plugin's `library_marker_id`).
+    Keyed(TypeId, u64),
+    /// Distinct instance identity (concrete type + pointer address).
+    /// Re-registering the same `Arc` is idempotent; registering two distinct
+    /// instances of the same struct under one name is a collision.
+    Instance(TypeId, usize),
+}
+
+impl DecoderIdentity {
+    /// Identity for a stateless Rust type `T`.
+    pub fn of_type<T: ?Sized + 'static>() -> Self {
+        Self {
+            kind: DecoderIdentityKind::Type(TypeId::of::<T>()),
+            type_name: type_name::<T>(),
+        }
+    }
+
+    /// Identity for a stateful/dynamic decoder of type `T` distinguished by
+    /// an explicit `key` (such as an FFI plugin's `library_marker_id`).
+    pub fn keyed<T: ?Sized + 'static>(key: u64) -> Self {
+        Self {
+            kind: DecoderIdentityKind::Keyed(TypeId::of::<T>(), key),
+            type_name: type_name::<T>(),
+        }
+    }
+
+    /// Identity for a specific decoder instance `T` at `ptr`.
+    pub fn instance<T: ?Sized + 'static>(ptr: *const T) -> Self {
+        Self {
+            kind: DecoderIdentityKind::Instance(
+                TypeId::of::<T>(),
+                ptr.cast::<()>().addr(),
+            ),
+            type_name: type_name::<T>(),
+        }
+    }
+
+    /// The Rust type name associated with this identity.
+    pub fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+}
+
+impl fmt::Display for DecoderIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            DecoderIdentityKind::Type(_) => write!(f, "{}", self.type_name),
+            DecoderIdentityKind::Keyed(_, key) => {
+                write!(f, "{} (key={key:#x})", self.type_name)
+            }
+            DecoderIdentityKind::Instance(_, addr) => {
+                write!(f, "{} (instance={addr:#x})", self.type_name)
+            }
+        }
+    }
+}
+
 /// One registered decoder, plus the identity that makes re-registering the
-/// same type a no-op while a genuine name collision is an error.
+/// same decoder a no-op while a genuine name collision is an error.
 #[derive(Clone)]
 struct Registered {
     decoder: Arc<dyn Any + Send + Sync>,
-    type_id: TypeId,
-    type_name: &'static str,
+    identity: DecoderIdentity,
 }
 
 /// A store of extension decoders, keyed by the trait they produce and the name
@@ -95,16 +164,35 @@ impl ProtoDecoderRegistry {
         T: ?Sized + 'static,
         D: Any + Send + Sync,
     {
+        self.register_decoder_with_identity::<Kind, D>(
+            name,
+            DecoderIdentity::of_type::<T>(),
+            decoder,
+        )
+    }
+
+    /// Register `decoder` under `name`, for extensions dispatched as `Kind`,
+    /// using an explicit [`DecoderIdentity`] for idempotency and collision
+    /// checks.
+    pub fn register_decoder_with_identity<Kind, D>(
+        &mut self,
+        name: &str,
+        identity: DecoderIdentity,
+        decoder: D,
+    ) -> Result<()>
+    where
+        Kind: ?Sized + 'static,
+        D: Any + Send + Sync,
+    {
         let registered = Registered {
             decoder: Arc::new(decoder),
-            type_id: TypeId::of::<T>(),
-            type_name: type_name::<T>(),
+            identity,
         };
         if name.is_empty() {
             return config_err!(
                 "Cannot register the extension {} decoder for {} under an empty name",
                 kind_label::<Kind>(),
-                registered.type_name
+                registered.identity
             );
         }
         match self
@@ -115,16 +203,18 @@ impl ProtoDecoderRegistry {
                 entry.insert(registered);
                 Ok(())
             }
-            // Re-registering the same type is a no-op: sessions are often
+            // Re-registering the same identity is a no-op: sessions are often
             // configured by more than one layer of an application.
-            Entry::Occupied(entry) if entry.get().type_id == registered.type_id => Ok(()),
+            Entry::Occupied(entry) if entry.get().identity == registered.identity => {
+                Ok(())
+            }
             Entry::Occupied(entry) => config_err!(
                 "Extension {} name '{}' is already registered by {}, cannot register {}. \
                  Namespace the name with the owning crate to avoid the collision.",
                 kind_label::<Kind>(),
                 entry.key().1,
-                entry.get().type_name,
-                registered.type_name
+                entry.get().identity,
+                registered.identity
             ),
         }
     }
@@ -159,8 +249,11 @@ impl ProtoDecoderRegistry {
 impl fmt::Debug for ProtoDecoderRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The decoders are opaque; the registered types are the useful part.
-        let mut entries: Vec<&str> =
-            self.decoders.values().map(|r| r.type_name).collect();
+        let mut entries: Vec<&str> = self
+            .decoders
+            .values()
+            .map(|r| r.identity.type_name())
+            .collect();
         entries.sort_unstable();
         f.debug_struct("ProtoDecoderRegistry")
             .field("registered", &entries)
@@ -309,6 +402,72 @@ mod tests {
         // A facade always pairs the same `D` with the same `Kind`; a mismatch
         // means the caller asked the wrong facade.
         assert!(registry.decoder::<dyn Plan, ExprDecoder>("one").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn keyed_identity_distinguishes_same_rust_type_from_different_providers() -> Result<()>
+    {
+        struct FfiBridge;
+        let mut registry = ProtoDecoderRegistry::new();
+
+        registry.register_decoder_with_identity::<dyn Plan, PlanDecoder>(
+            "shared.Exec",
+            DecoderIdentity::keyed::<FfiBridge>(0x1000),
+            plan_decoder,
+        )?;
+
+        // Same provider (same key): idempotent.
+        registry.register_decoder_with_identity::<dyn Plan, PlanDecoder>(
+            "shared.Exec",
+            DecoderIdentity::keyed::<FfiBridge>(0x1000),
+            plan_decoder,
+        )?;
+
+        // Different provider (same Rust TypeId, different key): collision.
+        let err = registry
+            .register_decoder_with_identity::<dyn Plan, PlanDecoder>(
+                "shared.Exec",
+                DecoderIdentity::keyed::<FfiBridge>(0x2000),
+                other_plan_decoder,
+            )
+            .expect_err("two providers with the same name must collide");
+        let msg = err.to_string();
+        assert!(msg.contains("0x1000") && msg.contains("0x2000"), "{msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn instance_identity_is_idempotent_for_same_ptr_and_collides_otherwise() -> Result<()>
+    {
+        #[expect(dead_code)]
+        struct Stateful(u8);
+        let a = Arc::new(Stateful(1));
+        let b = Arc::new(Stateful(2));
+
+        let mut registry = ProtoDecoderRegistry::new();
+        registry.register_decoder_with_identity::<dyn Plan, PlanDecoder>(
+            "stateful.Exec",
+            DecoderIdentity::instance(Arc::as_ptr(&a)),
+            plan_decoder,
+        )?;
+
+        // Same Arc allocation: idempotent.
+        registry.register_decoder_with_identity::<dyn Plan, PlanDecoder>(
+            "stateful.Exec",
+            DecoderIdentity::instance(Arc::as_ptr(&a)),
+            plan_decoder,
+        )?;
+
+        // Distinct allocation of the same struct: collision.
+        let err = registry
+            .register_decoder_with_identity::<dyn Plan, PlanDecoder>(
+                "stateful.Exec",
+                DecoderIdentity::instance(Arc::as_ptr(&b)),
+                other_plan_decoder,
+            )
+            .expect_err("two distinct stateful instances under one name must collide");
+        assert!(err.to_string().contains("already registered"), "{err}");
         Ok(())
     }
 }

@@ -8,15 +8,16 @@
 //! is shared with every other extension kind, so a session carries one
 //! registry.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use datafusion_common::Result;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 pub use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 pub use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
-pub use datafusion_proto_models::ProtoDecoderRegistry;
 use datafusion_proto_models::protobuf::PhysicalExprNode;
 use datafusion_proto_models::protobuf::physical_expr_node::ExprType;
+pub use datafusion_proto_models::{DecoderIdentity, ProtoDecoderRegistry};
 
 /// The wire name of an extension [`PhysicalExpr`], and the constructor that
 /// rebuilds it.
@@ -131,10 +132,69 @@ pub trait ExtensionExprFromProto: PhysicalExpr + Sized {
     /// Column::register_proto(&mut registry).unwrap();
     /// ```
     fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
-        registry.register_decoder::<dyn PhysicalExpr, Self, PhysicalExprDecoder>(
-            Self::NAME,
-            Self::try_from_proto,
+        register_physical_expr_decoder(
+            registry,
+            Arc::new(StatelessExprDecoder::<Self>(PhantomData)),
         )
+    }
+}
+
+/// Stateful decoder for an extension [`PhysicalExpr`].
+///
+/// Most Rust extensions should implement [`ExtensionExprFromProto`] instead.
+/// Implement this trait when a decoder carries its own state or resolves its
+/// wire name at runtime (for example, an FFI bridge forwarding to a foreign
+/// plugin).
+pub trait PhysicalExprProtoDecoder: Send + Sync + 'static {
+    /// The wire name this decoder handles.
+    fn name(&self) -> &str;
+
+    /// Rebuild the expression from `node` and `ctx`.
+    fn try_from_proto(
+        &self,
+        node: &PhysicalExprNode,
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>>;
+
+    /// Identity used to distinguish idempotent re-registration from a name
+    /// collision.
+    fn identity(&self) -> DecoderIdentity {
+        DecoderIdentity::instance(self)
+    }
+}
+
+/// Register a stateful [`PhysicalExprProtoDecoder`] in `registry` under its
+/// [`name`](PhysicalExprProtoDecoder::name).
+pub fn register_physical_expr_decoder(
+    registry: &mut ProtoDecoderRegistry,
+    decoder: Arc<dyn PhysicalExprProtoDecoder>,
+) -> Result<()> {
+    let name = decoder.name().to_string();
+    let identity = decoder.identity();
+    registry.register_decoder_with_identity::<dyn PhysicalExpr, PhysicalExprDecoder>(
+        &name, identity, decoder,
+    )
+}
+
+struct StatelessExprDecoder<T>(PhantomData<fn() -> T>);
+
+impl<T: ExtensionExprFromProto + 'static> PhysicalExprProtoDecoder
+    for StatelessExprDecoder<T>
+{
+    fn name(&self) -> &str {
+        T::NAME
+    }
+
+    fn try_from_proto(
+        &self,
+        node: &PhysicalExprNode,
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        T::try_from_proto(node, ctx)
+    }
+
+    fn identity(&self) -> DecoderIdentity {
+        DecoderIdentity::of_type::<T>()
     }
 }
 
@@ -163,17 +223,8 @@ pub fn extension_expr_node<T: ExtensionExprFromProto>(
     })
 }
 
-/// How this facade stores a decoder in the shared registry: a function pointer
-/// to the monomorphized [`ExtensionExprFromProto::try_from_proto`].
-///
-/// Deliberately private, and the same type on both the
-/// [`ExtensionExprFromProto::register_proto`] and the [`decode_physical_expr`] side.
-/// [`ExtensionExprFromProto`] is the public contract and
-/// [`decode_physical_expr`] (hidden, internal to DataFusion) is the only way
-/// to invoke one, so the storage
-/// can change later without a breaking change.
-type PhysicalExprDecoder =
-    fn(&PhysicalExprNode, &PhysicalExprDecodeCtx<'_>) -> Result<Arc<dyn PhysicalExpr>>;
+/// How this facade stores a decoder in the shared registry.
+type PhysicalExprDecoder = Arc<dyn PhysicalExprProtoDecoder>;
 
 /// Decode `node` with the extension expression decoder registered under the
 /// name `node` carries.
@@ -199,7 +250,7 @@ pub fn decode_physical_expr(
 ) -> Option<Result<Arc<dyn PhysicalExpr>>> {
     let name = expr_name(node)?;
     let decoder = registry.decoder::<dyn PhysicalExpr, PhysicalExprDecoder>(name)?;
-    Some(decoder(node, ctx))
+    Some(decoder.try_from_proto(node, ctx))
 }
 
 /// Every extension expression name registered in `registry`, in arbitrary

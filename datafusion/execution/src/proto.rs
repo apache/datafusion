@@ -18,6 +18,7 @@
 //! | Higher-order | [`HigherOrderUDFImpl::try_encode_state`] | [`HigherOrderUdfFromProto`] |
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use datafusion_common::{Result, plan_err};
@@ -26,7 +27,7 @@ use datafusion_expr::{
     AggregateUDF, AggregateUDFImpl, HigherOrderUDF, HigherOrderUDFImpl, ScalarUDF,
     ScalarUDFImpl, WindowUDF, WindowUDFImpl,
 };
-pub use datafusion_proto_models::ProtoDecoderRegistry;
+pub use datafusion_proto_models::{DecoderIdentity, ProtoDecoderRegistry};
 
 use crate::TaskContext;
 
@@ -72,12 +73,13 @@ impl<'a> FunctionDecodeCtx<'a> {
         type_name: &str,
         payload: &[u8],
     ) -> Result<Arc<ScalarUDF>> {
-        decode_self_encoded::<ScalarUDF>(
+        decode_self_encoded::<ScalarUDF, Arc<dyn ScalarUdfProtoDecoder>>(
             self.task_ctx,
             "scalar",
             "ScalarUdfFromProto",
             type_name,
             payload,
+            |d, bytes, ctx| d.try_from_proto(bytes, ctx),
         )
     }
 
@@ -88,12 +90,13 @@ impl<'a> FunctionDecodeCtx<'a> {
         type_name: &str,
         payload: &[u8],
     ) -> Result<Arc<AggregateUDF>> {
-        decode_self_encoded::<AggregateUDF>(
+        decode_self_encoded::<AggregateUDF, Arc<dyn AggregateUdfProtoDecoder>>(
             self.task_ctx,
             "aggregate",
             "AggregateUdfFromProto",
             type_name,
             payload,
+            |d, bytes, ctx| d.try_from_proto(bytes, ctx),
         )
     }
 
@@ -104,12 +107,13 @@ impl<'a> FunctionDecodeCtx<'a> {
         type_name: &str,
         payload: &[u8],
     ) -> Result<Arc<WindowUDF>> {
-        decode_self_encoded::<WindowUDF>(
+        decode_self_encoded::<WindowUDF, Arc<dyn WindowUdfProtoDecoder>>(
             self.task_ctx,
             "window",
             "WindowUdfFromProto",
             type_name,
             payload,
+            |d, bytes, ctx| d.try_from_proto(bytes, ctx),
         )
     }
 
@@ -120,34 +124,34 @@ impl<'a> FunctionDecodeCtx<'a> {
         type_name: &str,
         payload: &[u8],
     ) -> Result<Arc<HigherOrderUDF>> {
-        decode_self_encoded::<HigherOrderUDF>(
+        decode_self_encoded::<HigherOrderUDF, Arc<dyn HigherOrderUdfProtoDecoder>>(
             self.task_ctx,
             "higher-order",
             "HigherOrderUdfFromProto",
             type_name,
             payload,
+            |d, bytes, ctx| d.try_from_proto(bytes, ctx),
         )
     }
 }
 
-type FunctionDecoder<F> = fn(&[u8], &FunctionDecodeCtx<'_>) -> Result<Arc<F>>;
-
-fn decode_self_encoded<F: 'static>(
+fn decode_self_encoded<F: 'static, D: std::any::Any + Send + Sync>(
     task_ctx: &TaskContext,
     kind: &str,
     trait_name: &str,
     type_name: &str,
     payload: &[u8],
+    invoke: fn(&D, &[u8], &FunctionDecodeCtx<'_>) -> Result<Arc<F>>,
 ) -> Result<Arc<F>> {
     let registry = task_ctx
         .session_config()
         .get_extension::<ProtoDecoderRegistry>();
     if let Some(decoder) = registry
         .as_deref()
-        .and_then(|r| r.decoder::<F, FunctionDecoder<F>>(type_name))
+        .and_then(|r| r.decoder::<F, D>(type_name))
     {
         let ctx = FunctionDecodeCtx::new(task_ctx);
-        return decoder(payload, &ctx);
+        return invoke(decoder, payload, &ctx);
     }
     let mut registered: Vec<&str> = registry
         .as_deref()
@@ -171,6 +175,9 @@ macro_rules! define_udf_from_proto {
     (
         $(#[$trait_doc:meta])*
         trait $trait_name:ident : $impl_trait:ident => $wrapper:ident,
+        decoder_trait: $decoder_trait:ident,
+        register_fn: $register_fn:ident,
+        adapter: $adapter:ident,
         names_fn: $names_fn:ident,
         kind_label: $kind_label:literal
     ) => {
@@ -212,10 +219,60 @@ macro_rules! define_udf_from_proto {
             /// Add it to a session with
             /// `config.update_extension(MyFunc::register_proto)?`.
             fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
-                registry.register_decoder::<$wrapper, Self, FunctionDecoder<$wrapper>>(
-                    Self::NAME,
-                    Self::try_from_proto,
-                )
+                $register_fn(registry, Arc::new($adapter::<Self>(PhantomData)))
+            }
+        }
+
+        #[doc = concat!("Stateful decoder for a ", $kind_label, ".")]
+        pub trait $decoder_trait: Send + Sync + 'static {
+            /// The wire type name this decoder handles.
+            fn name(&self) -> &str;
+
+            /// Rebuild the function from `payload` and `ctx`.
+            fn try_from_proto(
+                &self,
+                payload: &[u8],
+                ctx: &FunctionDecodeCtx<'_>,
+            ) -> Result<Arc<$wrapper>>;
+
+            /// Identity used to distinguish idempotent re-registration from a
+            /// name collision.
+            fn identity(&self) -> DecoderIdentity {
+                DecoderIdentity::instance(self)
+            }
+        }
+
+        #[doc = concat!("Register a stateful [`", stringify!($decoder_trait), "`] in `registry`.")]
+        pub fn $register_fn(
+            registry: &mut ProtoDecoderRegistry,
+            decoder: Arc<dyn $decoder_trait>,
+        ) -> Result<()> {
+            let name = decoder.name().to_string();
+            let identity = decoder.identity();
+            registry.register_decoder_with_identity::<$wrapper, Arc<dyn $decoder_trait>>(
+                &name,
+                identity,
+                decoder,
+            )
+        }
+
+        struct $adapter<T>(PhantomData<fn() -> T>);
+
+        impl<T: $trait_name + 'static> $decoder_trait for $adapter<T> {
+            fn name(&self) -> &str {
+                T::NAME
+            }
+
+            fn try_from_proto(
+                &self,
+                payload: &[u8],
+                ctx: &FunctionDecodeCtx<'_>,
+            ) -> Result<Arc<$wrapper>> {
+                T::try_from_proto(payload, ctx)
+            }
+
+            fn identity(&self) -> DecoderIdentity {
+                DecoderIdentity::of_type::<T>()
             }
         }
 
@@ -319,6 +376,9 @@ define_udf_from_proto! {
     /// NotAScalarUdf::register_proto(&mut registry).unwrap();
     /// ```
     trait ScalarUdfFromProto : ScalarUDFImpl => ScalarUDF,
+    decoder_trait: ScalarUdfProtoDecoder,
+    register_fn: register_scalar_udf_decoder,
+    adapter: StatelessScalarUdfDecoder,
     names_fn: scalar_udf_names,
     kind_label: "scalar UDF"
 }
@@ -330,6 +390,9 @@ define_udf_from_proto! {
     /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
     /// every function kind.
     trait AggregateUdfFromProto : AggregateUDFImpl => AggregateUDF,
+    decoder_trait: AggregateUdfProtoDecoder,
+    register_fn: register_aggregate_udf_decoder,
+    adapter: StatelessAggregateUdfDecoder,
     names_fn: aggregate_udf_names,
     kind_label: "aggregate UDF"
 }
@@ -341,6 +404,9 @@ define_udf_from_proto! {
     /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
     /// every function kind.
     trait WindowUdfFromProto : WindowUDFImpl => WindowUDF,
+    decoder_trait: WindowUdfProtoDecoder,
+    register_fn: register_window_udf_decoder,
+    adapter: StatelessWindowUdfDecoder,
     names_fn: window_udf_names,
     kind_label: "window UDF"
 }
@@ -352,6 +418,9 @@ define_udf_from_proto! {
     /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
     /// every function kind.
     trait HigherOrderUdfFromProto : HigherOrderUDFImpl => HigherOrderUDF,
+    decoder_trait: HigherOrderUdfProtoDecoder,
+    register_fn: register_higher_order_udf_decoder,
+    adapter: StatelessHigherOrderUdfDecoder,
     names_fn: higher_order_udf_names,
     kind_label: "higher-order function"
 }
@@ -662,6 +731,51 @@ mod tests {
             ),
             "{missing}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stateful_scalar_udf_decoder_works_with_decode_ctx() -> Result<()> {
+        struct PrefixedScalarDecoder {
+            wire_name: String,
+            prefix: String,
+        }
+
+        impl ScalarUdfProtoDecoder for PrefixedScalarDecoder {
+            fn name(&self) -> &str {
+                &self.wire_name
+            }
+
+            fn try_from_proto(
+                &self,
+                payload: &[u8],
+                _ctx: &FunctionDecodeCtx<'_>,
+            ) -> Result<Arc<ScalarUDF>> {
+                let suffix = std::str::from_utf8(payload).unwrap_or("x");
+                Ok(Arc::new(ScalarUDF::new_from_impl(StubScalar::new(
+                    &format!("{}_{suffix}", self.prefix),
+                ))))
+            }
+        }
+
+        let decoder: Arc<dyn ScalarUdfProtoDecoder> = Arc::new(PrefixedScalarDecoder {
+            wire_name: "stateful.Scalar".to_string(),
+            prefix: "v2".to_string(),
+        });
+
+        let mut config = SessionConfig::new();
+        config.update_extension(|reg| {
+            register_scalar_udf_decoder(reg, Arc::clone(&decoder))
+        })?;
+        // Same Arc is idempotent.
+        config.update_extension(|reg| {
+            register_scalar_udf_decoder(reg, Arc::clone(&decoder))
+        })?;
+
+        let task_ctx = TaskContext::default().with_session_config(config);
+        let ctx = FunctionDecodeCtx::new(&task_ctx);
+        let decoded = ctx.decode_scalar_udf("stateful.Scalar", b"fn")?;
+        assert_eq!(decoded.name(), "v2_fn");
         Ok(())
     }
 }

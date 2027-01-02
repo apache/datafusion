@@ -69,8 +69,8 @@ use datafusion_expr::proto::FunctionEncodeCtx;
 use datafusion_expr::{AggregateUDF, ScalarUDF, WindowUDF};
 use datafusion_physical_expr::PhysicalExpr;
 pub use datafusion_physical_expr::proto::{
-    ExtensionExprFromProto, decode_physical_expr, extension_expr_node,
-    physical_expr_names,
+    ExtensionExprFromProto, PhysicalExprProtoDecoder, decode_physical_expr,
+    extension_expr_node, physical_expr_names, register_physical_expr_decoder,
 };
 use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecode;
 pub use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
@@ -84,11 +84,14 @@ use datafusion_proto_models::protobuf::{
 use crate::ExecutionPlan;
 use crate::materialized_cte::MaterializedCteBuffer;
 
-pub use datafusion_proto_models::ProtoDecoderRegistry;
+pub use datafusion_proto_models::{DecoderIdentity, ProtoDecoderRegistry};
 // Not public API: see `decode_execution_plan`.
 #[doc(hidden)]
 pub use registry::decode_execution_plan;
-pub use registry::{ExtensionPlanFromProto, execution_plan_names};
+pub use registry::{
+    ExecutionPlanProtoDecoder, ExtensionPlanFromProto, execution_plan_names,
+    register_execution_plan_decoder,
+};
 
 /// Internal dispatch trait backing [`ExecutionPlanEncodeCtx`].
 ///
