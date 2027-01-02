@@ -72,8 +72,11 @@ impl CastPredicatePreimage {
 ///   `Timestamps`, rejecting literal conversions outside the target's range or
 ///   that would lose decimal digits
 /// * string → string between `Utf8`, `LargeUtf8` and `Utf8View`
-/// * wrapping a value into, or unwrapping it out of, a `Dictionary` whose value
-///   type matches the literal's type
+/// * unwrapping a value out of a `Dictionary` whose value type matches the
+///   target type, and wrapping a literal into a `Dictionary`, first converting
+///   the literal into the value type by the same rules as a numeric target
+///   above; a value type those rules do not cover (such as a differing string
+///   type) yields `None`
 /// * `Binary` → `FixedSizeBinary` of the matching length
 /// * `Timestamp` → `Timestamp` cast between different time units is allowed even
 ///   though it can truncate (for example nanoseconds → seconds), and a unit
@@ -906,9 +909,14 @@ fn try_cast_numeric_literal(
         | DataType::Date32
         | DataType::Date64 => 1_i128,
         DataType::Timestamp(_, _) => 1_i128,
-        DataType::Decimal32(_, scale) => 10_i128.pow(*scale as u32),
-        DataType::Decimal64(_, scale) => 10_i128.pow(*scale as u32),
-        DataType::Decimal128(_, scale) => 10_i128.pow(*scale as u32),
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale) => {
+            // A direct caller of this public helper can pass a negative-scale
+            // decimal target that the predicate preimage gate would reject, so
+            // the scale arithmetic is fallible rather than panicking.
+            10_i128.checked_pow(u32::try_from(*scale).ok()?)?
+        }
         _ => return None,
     };
     let (target_min, target_max) = match target_type {
@@ -1083,6 +1091,13 @@ fn try_cast_dictionary(
         {
             ScalarValue::Dictionary(index_type.clone(), Box::new(lit_value.clone()))
         }
+        // Convert the literal to the value type before wrapping it. Only a
+        // numeric conversion is attempted, so a `Dictionary` whose value type
+        // is a different string type still returns `None`.
+        (_, DataType::Dictionary(index_type, inner_type)) => ScalarValue::Dictionary(
+            index_type.clone(),
+            Box::new(try_cast_numeric_literal(lit_value, inner_type)?),
+        ),
         _ => {
             return None;
         }
@@ -2269,6 +2284,34 @@ mod tests {
                 ExpectedCast::Value(s.clone()),
             )
         }
+    }
+
+    #[test]
+    fn test_try_cast_dictionary_negative_scale_decimal_is_none() {
+        // In a predicate rewrite the exactness gate rejects a negative-scale
+        // decimal as the cast's source column, so this helper is never asked to
+        // convert a literal into one there. A direct caller is not gated,
+        // though: wrapping an integer literal into a `Dictionary` whose value
+        // type has a negative scale must return `None`, not panic on the scale
+        // arithmetic.
+        assert_eq!(
+            try_cast_literal_to_type(
+                &ScalarValue::Int64(Some(10)),
+                &DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Decimal128(5, -1)),
+                ),
+            ),
+            None
+        );
+        // The same holds for a bare negative-scale decimal value type.
+        assert_eq!(
+            try_cast_literal_to_type(
+                &ScalarValue::Int64(Some(10)),
+                &DataType::Decimal128(5, -1),
+            ),
+            None
+        );
     }
 
     #[test]
