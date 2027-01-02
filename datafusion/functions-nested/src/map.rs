@@ -600,7 +600,12 @@ fn build_map_array(
     nulls_bitmap: Option<arrow::buffer::NullBuffer>,
     entries: &FieldRef,
 ) -> Result<ColumnarValue> {
-    if keys.len() != values.len() {
+    if keys.len() != values.len()
+        || keys
+            .iter()
+            .zip(values.iter())
+            .any(|(key, value)| key.len() != value.len())
+    {
         return exec_err!("map requires key and value lists to have the same length");
     }
 
