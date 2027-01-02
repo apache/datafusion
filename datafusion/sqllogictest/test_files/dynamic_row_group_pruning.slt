@@ -428,5 +428,70 @@ set datafusion.execution.target_partitions = 4;
 statement ok
 RESET datafusion.explain.analyze_level;
 
+# Partitioned hash join with filter pushdown off. The probe scan uses the dynamic
+# filter only for statistics pruning, so no row is tested against it. The merged
+# key-range bitmap of all build partitions prunes row groups 1 and 2, which the
+# [5, 390] bounds alone cannot prune.
+statement ok
+set datafusion.execution.parquet.pushdown_filters = false;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values = 0;
+
+statement ok
+COPY (SELECT CAST(i AS BIGINT) AS k FROM generate_series(0, 399) AS t(i))
+TO 'test_files/scratch/dynamic_row_group_pruning/pdoff_probe.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '100');
+
+statement ok
+CREATE EXTERNAL TABLE pdoff_probe STORED AS PARQUET
+LOCATION 'test_files/scratch/dynamic_row_group_pruning/pdoff_probe.parquet';
+
+# One input partition per `UNION ALL` branch makes the planner repartition both
+# sides. `array_map_created_count=2` shows that two join partitions have build rows:
+# with only one, the filter is that partition's own, as in a collect-left join.
+statement ok
+CREATE TABLE pdoff_build AS
+SELECT CAST(5 AS BIGINT) AS k UNION ALL SELECT CAST(17 AS BIGINT) UNION ALL SELECT CAST(390 AS BIGINT);
+
+query TT
+explain analyze select pdoff_probe.k from pdoff_build join pdoff_probe on pdoff_build.k = pdoff_probe.k;
+----
+Plan with Metrics
+01)HashJoinExec: mode=Partitioned, <slt:ignore>array_map_created_count=2,<slt:ignore>
+02)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=3, <slt:ignore>
+03)----DataSourceExec: partitions=3, <slt:ignore>
+04)--RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1, <slt:ignore>
+05)----DataSourceExec: <slt:ignore>predicate=DynamicFilter [ k@0 >= 5 AND k@0 <= 390 AND hash_lookup ], <slt:ignore>KEY_RANGE_BITMAP(k_min@3, k_max@0, 3/512 buckets), <slt:ignore>row_groups_pruned_statistics=4 total → 2 matched, <slt:ignore>pushdown_rows_matched=0, pushdown_rows_pruned=0, <slt:ignore>
+
+query I rowsort
+select pdoff_probe.k from pdoff_build join pdoff_probe on pdoff_build.k = pdoff_probe.k;
+----
+17
+390
+5
+
+statement ok
+RESET datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values;
+
+statement ok
+drop table pdoff_build;
+
+statement ok
+drop table pdoff_probe;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;
+
 statement ok
 RESET datafusion.execution.parquet.pushdown_filters;
