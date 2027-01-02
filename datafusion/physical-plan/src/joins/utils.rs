@@ -1293,6 +1293,11 @@ fn estimate_disjoint_inputs(
     None
 }
 
+/// Semi join coverage guessed for a key column whose inner distinct count is
+/// only a bound derived from its value range. PostgreSQL's `eqjoinsel_semi`
+/// uses the same `0.5` when either side's distinct count is a default.
+const UNCERTAIN_OVERLAP_SELECTIVITY: f64 = 0.5;
+
 /// Estimates the number of outer rows that have at least one matching
 /// key on the inner side (i.e. semi join cardinality) using NDV
 /// (Number of Distinct Values) statistics.
@@ -1317,11 +1322,18 @@ fn estimate_disjoint_inputs(
 /// semi_cardinality = outer_rows * product_i(selectivity_i)
 /// ```
 ///
+/// An inner distinct count derived from the value range (the column has more
+/// rows than values in its range) bounds the values that occur but does not say
+/// how many do. Such a column's `min(outer_ndv_i, inner_ndv_i) / outer_ndv_i`
+/// is replaced by `min(UNCERTAIN_OVERLAP_SELECTIVITY, inner_ndv_i / outer_ndv_i)`,
+/// which caps the product of the other columns' terms instead of multiplying
+/// it, because the columns of a composite key are rarely independent.
+///
 /// Anti join cardinality is derived as the complement:
 /// `outer_rows - semi_cardinality`.
 ///
 /// With `NullEqualsNothing`, boundary cases are:
-/// * `inner_ndv >= outer_ndv` → selectivity = `1.0 - null_frac`
+/// * `inner_ndv >= outer_ndv`, not range-derived → selectivity = `1.0 - null_frac`
 /// * `null_frac = 1.0` → selectivity = 0.0 (no non-null rows can match)
 /// * Missing NDV statistics → returns `None` (fallback to `outer_rows`)
 ///
@@ -1346,7 +1358,9 @@ fn estimate_semi_join_cardinality(
         return Some(0);
     }
 
-    let mut selectivity = 1.0_f64;
+    let mut coverage = 1.0_f64;
+    let mut guessed_coverage = 1.0_f64;
+    let mut non_null_fraction = 1.0_f64;
     let mut has_selectivity_estimate = false;
 
     for (outer_stat, inner_stat) in outer_key_stats.iter().zip(inner_key_stats.iter()) {
@@ -1361,7 +1375,8 @@ fn estimate_semi_join_cardinality(
         }
 
         let outer_ndv = max_distinct_count(outer_num_rows, outer_stat);
-        let inner_ndv = max_distinct_count(inner_num_rows, inner_stat);
+        let (inner_ndv, inner_ndv_is_range_bound) =
+            max_distinct_count_with_range_flag(inner_num_rows, inner_stat);
 
         if let (Some(&o), Some(&i)) = (outer_ndv.get_value(), inner_ndv.get_value())
             && o > 0
@@ -1381,12 +1396,20 @@ fn estimate_semi_join_cardinality(
             } else {
                 0.0
             };
-            selectivity *= (o.min(i) as f64) / (o as f64) * (1.0 - null_frac);
+            if inner_ndv_is_range_bound {
+                guessed_coverage = guessed_coverage
+                    .min(UNCERTAIN_OVERLAP_SELECTIVITY)
+                    .min(i as f64 / o as f64);
+            } else {
+                coverage *= (o.min(i) as f64) / (o as f64);
+            }
+            non_null_fraction *= 1.0 - null_frac;
             has_selectivity_estimate = true;
         }
     }
 
     if has_selectivity_estimate {
+        let selectivity = coverage.min(guessed_coverage) * non_null_fraction;
         Some((outer_rows as f64 * selectivity).ceil() as usize)
     } else {
         None
@@ -1402,10 +1425,21 @@ fn max_distinct_count(
     num_rows: &Precision<usize>,
     stats: &ColumnStatistics,
 ) -> Precision<usize> {
+    max_distinct_count_with_range_flag(num_rows, stats).0
+}
+
+/// [`max_distinct_count`], and whether the count is the number of values
+/// between `min_value` and `max_value`. That count is used when it is below the
+/// non-null row count or the row count is unknown, so it bounds the distinct
+/// count but does not say how many of the values occur.
+fn max_distinct_count_with_range_flag(
+    num_rows: &Precision<usize>,
+    stats: &ColumnStatistics,
+) -> (Precision<usize>, bool) {
     match &stats.distinct_count {
         &dc @ (Precision::Exact(_) | Precision::Inexact(_)) => {
             // NDV can never exceed the number of rows
-            match num_rows {
+            let count = match num_rows {
                 Precision::Absent => dc,
                 _ => {
                     if dc.get_value() <= num_rows.get_value() {
@@ -1414,7 +1448,8 @@ fn max_distinct_count(
                         num_rows.to_inexact()
                     }
                 }
-            }
+            };
+            (count, false)
         }
         _ => {
             // The number can never be greater than the number of rows we have
@@ -1454,16 +1489,16 @@ fn max_distinct_count(
                     if stats.min_value.is_exact().unwrap()
                         && stats.max_value.is_exact().unwrap()
                     {
-                        Precision::Exact(range_dc)
+                        (Precision::Exact(range_dc), true)
                     } else {
-                        Precision::Inexact(range_dc)
+                        (Precision::Inexact(range_dc), true)
                     }
                 } else {
-                    result
+                    (result, false)
                 };
             }
 
-            result
+            (result, false)
         }
     }
 }
@@ -4852,11 +4887,13 @@ mod tests {
                 (10, Inexact(15), Inexact(25), Absent, Absent),
                 Some(46),
             ),
+            // The inner (left) side has 50 rows over 11 values, so its distinct
+            // count is a range bound: ceil(10 * min(0.5, 11 / 10)) = 5.
             (
                 JoinType::RightSemi,
                 (50, Inexact(10), Inexact(20), Absent, Absent),
                 (10, Inexact(15), Inexact(25), Absent, Absent),
-                Some(10),
+                Some(5),
             ),
             (
                 JoinType::LeftSemi,
@@ -4892,7 +4929,7 @@ mod tests {
                 JoinType::RightAnti,
                 (50, Inexact(10), Inexact(20), Absent, Absent),
                 (10, Inexact(15), Inexact(25), Absent, Absent),
-                Some(0),
+                Some(5),
             ),
             (
                 JoinType::LeftAnti,
@@ -5020,6 +5057,37 @@ mod tests {
                 (200, Absent, Absent, Inexact(10), Absent),
                 Some(100),
             ),
+            // 101 inner rows over keys 1..100 repeat a value, so their distinct
+            // count is a range bound: anti = 100 - 100 * min(0.5, 100 / 100).
+            // 100 rows may be unique, so their row count covers every outer key.
+            (
+                JoinType::LeftAnti,
+                (100, Inexact(1), Inexact(100), Absent, Absent),
+                (101, Inexact(1), Inexact(100), Absent, Absent),
+                Some(50),
+            ),
+            (
+                JoinType::LeftAnti,
+                (100, Inexact(1), Inexact(100), Absent, Absent),
+                (100, Inexact(1), Inexact(100), Absent, Absent),
+                Some(0),
+            ),
+            // The range bound caps the guess: at most 3 of the 100 outer keys
+            // can match.
+            (
+                JoinType::LeftAnti,
+                (100, Inexact(1), Inexact(1000), Absent, Absent),
+                (200, Inexact(1), Inexact(3), Absent, Absent),
+                Some(97),
+            ),
+            // The outer null fraction applies to the guess:
+            // semi = ceil(100 * 0.5 * (1 - 20 / 100)) = 40.
+            (
+                JoinType::LeftSemi,
+                (100, Inexact(1), Inexact(1000), Absent, Inexact(20)),
+                (200, Inexact(1), Inexact(150), Absent, Absent),
+                Some(40),
+            ),
         ];
 
         let join_on = vec![(
@@ -5066,6 +5134,58 @@ mod tests {
                 "failure for join_type: {join_type}"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_semi_join_range_bound_column_caps_other_columns() -> Result<()> {
+        let join_on = vec![
+            (
+                Arc::new(Column::new("l_col0", 0)) as _,
+                Arc::new(Column::new("r_col0", 0)) as _,
+            ),
+            (
+                Arc::new(Column::new("l_col1", 1)) as _,
+                Arc::new(Column::new("r_col1", 1)) as _,
+            ),
+        ];
+        // col0 has reported distinct counts: coverage = inner_ndv / 100.
+        // col1's inner side has 200 rows over 150 values, so its distinct count
+        // is a range bound: guess = min(0.5, 150 / 100) = 0.5.
+        let semi_rows = |col0_inner_ndv| {
+            estimate_join_cardinality(
+                &JoinType::LeftSemi,
+                Statistics {
+                    num_rows: Inexact(100),
+                    total_byte_size: Absent,
+                    column_statistics: vec![
+                        create_column_stats(Absent, Absent, Inexact(100), Absent),
+                        create_column_stats(Inexact(1), Inexact(1000), Absent, Absent),
+                    ],
+                },
+                Statistics {
+                    num_rows: Inexact(200),
+                    total_byte_size: Absent,
+                    column_statistics: vec![
+                        create_column_stats(
+                            Absent,
+                            Absent,
+                            Inexact(col0_inner_ndv),
+                            Absent,
+                        ),
+                        create_column_stats(Inexact(1), Inexact(150), Absent, Absent),
+                    ],
+                },
+                &join_on,
+                NullEquality::NullEqualsNothing,
+            )
+            .map(|stats| stats.num_rows)
+        };
+
+        // The guess caps the other columns' coverage instead of multiplying it.
+        assert_eq!(semi_rows(10), Some(10));
+        assert_eq!(semi_rows(80), Some(50));
 
         Ok(())
     }
