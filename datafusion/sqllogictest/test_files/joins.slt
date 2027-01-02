@@ -7180,6 +7180,79 @@ DROP TABLE shj_precision_lhs;
 statement ok
 DROP TABLE shj_precision_rhs;
 
+# A mismatch between timestamp and duration units can prevent early pruning (#28641).
+statement ok
+SET datafusion.execution.time_zone = 'UTC';
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+COPY (
+    SELECT * FROM (VALUES
+        (1, '2023-01-02T00:00:10'),
+        (1, '2023-01-02T00:00:10'),
+        (1, '2023-01-02T00:00:06'),
+        (1, '2023-01-02T00:00:06')
+    ) AS t(k, ts)
+    ORDER BY ts DESC
+)
+TO 'test_files/scratch/joins/shj_seconds_rhs.csv'
+STORED AS CSV OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_seconds_lhs (k INT, ts TIMESTAMP(0) WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_precision_lhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE shj_seconds_rhs (k INT, ts TIMESTAMP(0) WITH TIME ZONE)
+STORED AS CSV
+WITH ORDER (ts DESC)
+LOCATION 'test_files/scratch/joins/shj_seconds_rhs.csv'
+OPTIONS ('format.has_header' 'true');
+
+# With one row per batch, the first 00:00:06 must leave 00:00:05 buffered
+# for the second match at the inclusive boundary.
+query PP rowsort
+SELECT l.ts, r.ts
+FROM shj_seconds_lhs l
+JOIN shj_seconds_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 second' <= r.ts;
+----
+2023-01-02T00:00:05Z 2023-01-02T00:00:06Z
+2023-01-02T00:00:05Z 2023-01-02T00:00:06Z
+2023-01-02T00:00:05Z 2023-01-02T00:00:10Z
+2023-01-02T00:00:05Z 2023-01-02T00:00:10Z
+
+# The first left row needs a match at or after 00:00:11, but the right stream
+# descends from 00:00:10. The anti join can emit it before the second left batch.
+query TT
+EXPLAIN ANALYZE
+SELECT l.k
+FROM shj_seconds_lhs l
+LEFT ANTI JOIN shj_seconds_rhs r
+  ON l.k = r.k
+ AND l.ts + INTERVAL '1 second' <= r.ts
+LIMIT 1;
+----
+<slt:ignore>SymmetricHashJoinExec<slt:ignore>left_input_batches=1,<slt:ignore>
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+DROP TABLE shj_seconds_lhs;
+
+statement ok
+DROP TABLE shj_seconds_rhs;
+
+statement ok
+RESET datafusion.execution.time_zone;
+
 statement ok
 RESET datafusion.execution.batch_size;
 

@@ -127,6 +127,7 @@
 //!    *** [1, 2] ∩ [sqrt(3), sqrt(4)] = [sqrt(3), 2]
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::mem::{size_of, size_of_val};
@@ -134,12 +135,13 @@ use std::sync::Arc;
 
 use super::utils::{
     convert_duration_type_to_interval, convert_interval_type_to_duration, get_inverse_op,
+    rescale_duration,
 };
 use crate::PhysicalExpr;
 use crate::expressions::{BinaryExpr, Literal};
 use crate::utils::{ExprTreeNode, build_dag};
 
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 use datafusion_expr::Operator;
@@ -270,8 +272,9 @@ pub fn propagate_arithmetic(
         // If we have a child whose type is a time interval (i.e. DataType::Interval),
         // we need special handling since timestamp differencing results in a
         // Duration type.
-        (DataType::Timestamp(..), DataType::Interval(_)) => {
+        (DataType::Timestamp(unit, _), DataType::Interval(_)) => {
             propagate_time_interval_at_right(
+                unit,
                 left_child,
                 right_child,
                 parent,
@@ -279,8 +282,9 @@ pub fn propagate_arithmetic(
                 &inverse_op,
             )
         }
-        (DataType::Interval(_), DataType::Timestamp(..)) => {
+        (DataType::Interval(_), DataType::Timestamp(unit, _)) => {
             propagate_time_interval_at_left(
+                unit,
                 left_child,
                 right_child,
                 parent,
@@ -748,6 +752,27 @@ fn propagate_right(
     .intersect(right)
 }
 
+// Timestamp arithmetic requires matching units. Keep the original unit to
+// restore the interval child's representation after propagation.
+fn duration_for_timestamp(
+    duration: &Interval,
+    unit: TimeUnit,
+) -> Option<(Cow<'_, Interval>, TimeUnit)> {
+    let DataType::Duration(original_unit) = duration.data_type() else {
+        return None;
+    };
+    // Arrow orders TimeUnit from seconds to nanoseconds. When converting to a
+    // coarser unit, even aligned endpoints can have finer offsets between them.
+    if unit < original_unit && duration.lower() != duration.upper() {
+        return None;
+    }
+    Some((rescale_duration(duration, unit)?, original_unit))
+}
+
+fn restore_time_interval(duration: &Interval, unit: TimeUnit) -> Option<Interval> {
+    convert_duration_type_to_interval(rescale_duration(duration, unit)?.as_ref())
+}
+
 /// During the propagation of [`Interval`] values on an [`ExprIntervalGraph`],
 /// if there exists a `timestamp - timestamp` operation, the result would be
 /// of type `Duration`. However, we may encounter a situation where a time interval
@@ -755,6 +780,7 @@ fn propagate_right(
 /// offers special handling for such cases, where the time interval resides on
 /// the left side of the operation.
 fn propagate_time_interval_at_left(
+    unit: TimeUnit,
     left_child: &Interval,
     right_child: &Interval,
     parent: &Interval,
@@ -766,17 +792,20 @@ fn propagate_time_interval_at_left(
     // the time intervals to the `Duration` type, then propagate, and then convert
     // the bounds to time intervals again.
     let result = if let Some(duration) = convert_interval_type_to_duration(left_child) {
-        match apply_operator(inverse_op, parent, right_child)?.intersect(duration)? {
-            Some(value) => {
-                let left = convert_duration_type_to_interval(&value);
-                let right = propagate_right(&value, parent, right_child, op, inverse_op)?;
-                match (left, right) {
-                    (Some(left), Some(right)) => Some((left, right)),
-                    _ => None,
-                }
-            }
-            None => None,
-        }
+        let Some((duration, original_unit)) = duration_for_timestamp(&duration, unit)
+        else {
+            return Ok(Some((left_child.clone(), right_child.clone())));
+        };
+        let Some(value) =
+            apply_operator(inverse_op, parent, right_child)?.intersect(duration)?
+        else {
+            return Ok(None);
+        };
+        let Some(left) = restore_time_interval(&value, original_unit) else {
+            return Ok(Some((left_child.clone(), right_child.clone())));
+        };
+        propagate_right(&value, parent, right_child, op, inverse_op)?
+            .map(|right| (left, right))
     } else {
         propagate_right(left_child, parent, right_child, op, inverse_op)?
             .map(|right| (left_child.clone(), right))
@@ -791,6 +820,7 @@ fn propagate_time_interval_at_left(
 /// offers special handling for such cases, where the time interval resides on
 /// the right side of the operation.
 fn propagate_time_interval_at_right(
+    unit: TimeUnit,
     left_child: &Interval,
     right_child: &Interval,
     parent: &Interval,
@@ -802,14 +832,23 @@ fn propagate_time_interval_at_right(
     // the time intervals to the `Duration` type, then propagate, and then convert
     // the bounds to time intervals again.
     let result = if let Some(duration) = convert_interval_type_to_duration(right_child) {
-        match apply_operator(inverse_op, parent, &duration)?.intersect(left_child)? {
-            Some(value) => {
-                propagate_right(left_child, parent, &duration, op, inverse_op)?
-                    .and_then(|right| convert_duration_type_to_interval(&right))
-                    .map(|right| (value, right))
-            }
-            None => None,
-        }
+        let Some((duration, original_unit)) = duration_for_timestamp(&duration, unit)
+        else {
+            return Ok(Some((left_child.clone(), right_child.clone())));
+        };
+        let Some(left) =
+            apply_operator(inverse_op, parent, &duration)?.intersect(left_child)?
+        else {
+            return Ok(None);
+        };
+        let Some(right) = propagate_right(left_child, parent, &duration, op, inverse_op)?
+        else {
+            return Ok(None);
+        };
+        let Some(right) = restore_time_interval(&right, original_unit) else {
+            return Ok(Some((left_child.clone(), right_child.clone())));
+        };
+        Some((left, right))
     } else {
         apply_operator(inverse_op, parent, right_child)?
             .intersect(left_child)?
@@ -829,7 +868,7 @@ mod tests {
     use crate::intervals::test_utils::gen_conjunctive_numerical_expr;
 
     use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
-    use arrow::datatypes::{Field, TimeUnit};
+    use arrow::datatypes::Field;
     use datafusion_common::ScalarValue;
 
     use itertools::Itertools;
@@ -1575,6 +1614,117 @@ mod tests {
         let final_node_count = graph.node_count();
         // Assert that the final node count is equal the previous node count (i.e., no node was pruned).
         assert_eq!(prev_node_count, final_node_count);
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_timestamp_interval_units() -> Result<()> {
+        for (timestamp, ticks) in [
+            (ScalarValue::TimestampSecond as fn(_, _) -> _, 1),
+            (ScalarValue::TimestampMillisecond, 1_000),
+            (ScalarValue::TimestampMicrosecond, 1_000_000),
+            (ScalarValue::TimestampNanosecond, 1_000_000_000),
+        ] {
+            for tz in [None, Some(Arc::<str>::from("UTC"))] {
+                let ts = |s: i64| timestamp(Some(s * ticks), tz.clone());
+                let child = Interval::try_new(ts(4), ts(6))?;
+                let expected = Interval::from(ts(5));
+                let sum = Interval::from(ts(6));
+                let difference = Interval::from(ts(4));
+                for offset in [
+                    Interval::from(ScalarValue::new_interval_mdn(0, 0, 1_000_000_000)),
+                    Interval::from(ScalarValue::new_interval_dt(0, 1_000)),
+                ] {
+                    let (left, right) =
+                        propagate_arithmetic(&Operator::Plus, &sum, &offset, &child)?
+                            .expect("interval + timestamp is feasible");
+                    assert_eq!(left, offset);
+                    assert_eq!(right, expected);
+                    assert_eq!(right.data_type(), child.data_type());
+
+                    for (op, parent) in
+                        [(Operator::Plus, &sum), (Operator::Minus, &difference)]
+                    {
+                        let (left, right) =
+                            propagate_arithmetic(&op, parent, &child, &offset)?
+                                .expect("timestamp +/- interval is feasible");
+                        assert_eq!(left, expected);
+                        assert_eq!(left.data_type(), child.data_type());
+                        assert_eq!(right, offset);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_interval_at_left_near_timestamp_limit() -> Result<()> {
+        let nanos = |n| ScalarValue::new_interval_mdn(0, 0, n);
+        let offset = Interval::try_new(nanos(-2), nanos(0))?;
+        for tz in [None, Some(Arc::<str>::from("UTC"))] {
+            let ts = |n| ScalarValue::TimestampNanosecond(Some(n), tz.clone());
+            let timestamp = Interval::from(ts(1));
+            let parent = Interval::try_new(ts(1), ts(i64::MAX - 1))?;
+            // Subtracting the original lower offset from the parent upper bound
+            // would overflow, but only a zero offset satisfies the constraint.
+            let (left, right) =
+                propagate_arithmetic(&Operator::Plus, &parent, &offset, &timestamp)?
+                    .expect("zero offset is feasible");
+            assert_eq!(left, Interval::from(nanos(0)));
+            assert_eq!(right, timestamp);
+            assert_eq!(right.data_type(), timestamp.data_type());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_timestamp_interval_inexact() -> Result<()> {
+        let ts = |s| ScalarValue::TimestampSecond(Some(s), None);
+        let child = Interval::try_new(ts(4), ts(6))?;
+        let parent = Interval::from(ts(5));
+        for offset in [
+            Interval::from(ScalarValue::new_interval_mdn(0, 0, 500_000_000)),
+            Interval::from(ScalarValue::new_interval_dt(0, -500)),
+            Interval::try_new(
+                ScalarValue::new_interval_dt(0, 0),
+                ScalarValue::new_interval_dt(0, 1_000),
+            )?,
+        ] {
+            for (left, right) in
+                [(&child, &offset), (&offset, &child), (&parent, &offset)]
+            {
+                assert_eq!(
+                    propagate_arithmetic(&Operator::Plus, &parent, left, right)?,
+                    Some((left.clone(), right.clone()))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagate_timestamp_interval_range() -> Result<()> {
+        let ts = |us| Interval::from(ScalarValue::TimestampMicrosecond(Some(us), None));
+        let offset = Interval::try_new(
+            ScalarValue::new_interval_dt(0, 0),
+            ScalarValue::new_interval_dt(0, 2),
+        )?;
+        let timestamp = ts(0);
+        assert_eq!(
+            propagate_arithmetic(&Operator::Plus, &ts(1_000), &offset, &timestamp)?,
+            Some((
+                Interval::from(ScalarValue::new_interval_dt(0, 1)),
+                timestamp.clone()
+            ))
+        );
+        // The inferred duration of 1,001 us is not a whole millisecond.
+        for (left, right) in [(&offset, &timestamp), (&timestamp, &offset)] {
+            assert_eq!(
+                propagate_arithmetic(&Operator::Plus, &ts(1_001), left, right)?,
+                Some((left.clone(), right.clone()))
+            );
+        }
         Ok(())
     }
 

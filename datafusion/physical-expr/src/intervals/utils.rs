@@ -4,6 +4,7 @@
 
 //! Utility functions for the interval arithmetic library
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 };
 
 use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::Operator;
 use datafusion_expr::interval_arithmetic::Interval;
@@ -194,6 +195,42 @@ fn convert_interval_bound_to_duration(
     }
 }
 
+/// Converts both duration bounds exactly, returning `None` on overflow or precision loss.
+pub(super) fn rescale_duration(
+    duration: &Interval,
+    unit: TimeUnit,
+) -> Option<Cow<'_, Interval>> {
+    if duration.data_type() == DataType::Duration(unit) {
+        return Some(Cow::Borrowed(duration));
+    }
+    let (nanos_per_unit, make_duration): (i128, fn(Option<i64>) -> ScalarValue) =
+        match unit {
+            TimeUnit::Second => (1_000_000_000, ScalarValue::DurationSecond),
+            TimeUnit::Millisecond => (1_000_000, ScalarValue::DurationMillisecond),
+            TimeUnit::Microsecond => (1_000, ScalarValue::DurationMicrosecond),
+            TimeUnit::Nanosecond => (1, ScalarValue::DurationNanosecond),
+        };
+    let convert = |bound: &ScalarValue| {
+        // The intermediate nanoseconds can exceed i64 even when the result fits.
+        let nanos = match bound {
+            ScalarValue::DurationSecond(Some(v)) => i128::from(*v) * 1_000_000_000,
+            ScalarValue::DurationMillisecond(Some(v)) => i128::from(*v) * 1_000_000,
+            ScalarValue::DurationMicrosecond(Some(v)) => i128::from(*v) * 1_000,
+            ScalarValue::DurationNanosecond(Some(v)) => i128::from(*v),
+            _ => return None,
+        };
+        // Truncation would make the inverse timestamp operation lossy.
+        if nanos % nanos_per_unit != 0 {
+            return None;
+        }
+        let ticks = i64::try_from(nanos / nanos_per_unit).ok()?;
+        Some(make_duration(Some(ticks)))
+    };
+    Interval::try_new(convert(duration.lower())?, convert(duration.upper())?)
+        .ok()
+        .map(Cow::Owned)
+}
+
 /// Converts an [`Interval`] of `Duration`s to one of time intervals, if applicable. Otherwise, returns [`None`].
 pub fn convert_duration_type_to_interval(interval: &Interval) -> Option<Interval> {
     if let (Some(lower), Some(upper)) = (
@@ -214,14 +251,17 @@ fn convert_duration_bound_to_interval(
         ScalarValue::DurationNanosecond(Some(duration)) => {
             Some(ScalarValue::new_interval_mdn(0, 0, *duration))
         }
-        ScalarValue::DurationMicrosecond(Some(duration)) => {
-            Some(ScalarValue::new_interval_mdn(0, 0, *duration * 1000))
-        }
-        ScalarValue::DurationMillisecond(Some(duration)) => {
-            Some(ScalarValue::new_interval_dt(0, *duration as i32))
-        }
+        ScalarValue::DurationMicrosecond(Some(duration)) => Some(
+            ScalarValue::new_interval_mdn(0, 0, duration.checked_mul(1_000)?),
+        ),
+        ScalarValue::DurationMillisecond(Some(duration)) => Some(
+            ScalarValue::new_interval_dt(0, i32::try_from(*duration).ok()?),
+        ),
         ScalarValue::DurationSecond(Some(duration)) => {
-            Some(ScalarValue::new_interval_dt(0, *duration as i32 * 1000))
+            Some(ScalarValue::new_interval_dt(
+                0,
+                i32::try_from(duration.checked_mul(1_000)?).ok()?,
+            ))
         }
         _ => None,
     }
@@ -257,6 +297,49 @@ mod tests {
     use super::*;
 
     use arrow::datatypes::{Field, Schema};
+
+    #[test]
+    fn test_rescale_duration_large_exact_bounds() -> Result<()> {
+        // Both endpoints fit in milliseconds but not in nanoseconds.
+        let limit = i64::MAX / 1_000;
+        let seconds = Interval::try_new(
+            ScalarValue::DurationSecond(Some(-limit)),
+            ScalarValue::DurationSecond(Some(limit)),
+        )?;
+        let millis = rescale_duration(&seconds, TimeUnit::Millisecond).unwrap();
+        let ms = |s| ScalarValue::DurationMillisecond(Some(s * 1_000));
+        assert_eq!(millis.lower(), &ms(-limit));
+        assert_eq!(millis.upper(), &ms(limit));
+        assert_eq!(
+            rescale_duration(&millis, TimeUnit::Second).as_deref(),
+            Some(&seconds)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rescale_duration_rejects_overflow_and_precision_loss() {
+        for bound in [
+            ScalarValue::DurationSecond(Some(i64::MAX / 1_000 + 1)),
+            ScalarValue::DurationSecond(Some(i64::MIN / 1_000 - 1)),
+            ScalarValue::DurationMicrosecond(Some(-1_001)),
+        ] {
+            assert!(
+                rescale_duration(&Interval::from(bound), TimeUnit::Millisecond).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn test_duration_to_interval_overflow() {
+        for bound in [
+            ScalarValue::DurationSecond(Some(2_147_484)),
+            ScalarValue::DurationMillisecond(Some(i64::from(i32::MIN) - 1)),
+            ScalarValue::DurationMicrosecond(Some(i64::MAX / 1_000 + 1)),
+        ] {
+            assert!(convert_duration_type_to_interval(&Interval::from(bound)).is_none());
+        }
+    }
 
     #[test]
     fn check_statistics_support_decimal() {
