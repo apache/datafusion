@@ -3043,6 +3043,7 @@ fn rewrite_placeholder_from_subquery(
 
 struct SchemaDisplay<'a>(&'a Expr);
 impl Display for SchemaDisplay<'_> {
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.0 {
             // The same as Display

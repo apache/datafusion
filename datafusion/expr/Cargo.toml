@@ -33,7 +33,11 @@ default = ["sql"]
 # Off by default so consumers that never serialize plans pay nothing. Mirrors
 # the `proto` feature on `datafusion-datasource` and friends.
 proto = ["dep:datafusion-proto-common", "dep:datafusion-proto-models"]
-recursive_protection = ["dep:recursive"]
+recursive_protection = [
+    "datafusion-common/recursive_protection",
+    "dep:recursive",
+    "sqlparser?/recursive-protection",
+]
 sql = ["sqlparser"]
 
 [dependencies]

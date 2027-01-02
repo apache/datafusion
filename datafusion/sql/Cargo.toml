@@ -31,7 +31,13 @@ name = "datafusion_sql"
 default = ["unicode_expressions", "unparser"]
 unicode_expressions = []
 unparser = []
-recursive_protection = ["dep:recursive", "dep:stacker"]
+recursive_protection = [
+    "datafusion-common/recursive_protection",
+    "datafusion-expr/recursive_protection",
+    "dep:recursive",
+    "dep:stacker",
+    "sqlparser/recursive-protection",
+]
 
 # Note the sql planner should not depend directly on the datafusion-function packages
 # so that it can be used in a standalone manner with other function implementations.

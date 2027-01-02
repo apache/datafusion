@@ -284,6 +284,7 @@ impl ExprSchemable for Expr {
     /// This function errors when it is not possible to compute its
     /// nullability.  This happens when the expression refers to a
     /// column that does not exist in the schema.
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn nullable(&self, input_schema: &dyn ExprSchema) -> Result<bool> {
         match self {
             Expr::Alias(Alias { expr, .. }) | Expr::Not(expr) | Expr::Negative(expr) => {
@@ -477,6 +478,7 @@ impl ExprSchemable for Expr {
     ///
     /// [`return_field_from_args`]: crate::ScalarUDF::return_field_from_args
     /// [`return_field`]: crate::AggregateUDF::return_field
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn to_field(
         &self,
         schema: &dyn ExprSchema,
