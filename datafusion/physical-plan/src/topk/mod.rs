@@ -491,9 +491,10 @@ impl TopK {
             self.heap.maybe_compact()?;
 
             // update memory reservation
-            if self.reservation.try_resize(self.size()).is_err() {
-                // A stored batch can be a slice that keeps a much larger batch alive
-                self.heap.compact()?;
+            if let Err(refused) = self.reservation.try_resize(self.size()) {
+                // A stored batch can be a slice that keeps a much larger batch alive.
+                // The copy can overflow small dictionary keys; report the cause instead.
+                self.heap.compact().map_err(|_| refused)?;
                 self.reservation.try_resize(self.size())?;
             }
 
@@ -4152,6 +4153,50 @@ mod tests {
         ));
         // It copied the two rows before giving up
         assert_eq!(topk.heap.store.total_rows, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_topk_reports_refusal_when_copy_fails() -> Result<()> {
+        // 100 values per batch fit `Int8` keys, the 200 kept rows do not
+        let batch = |start: i32| {
+            let values = StringArray::from_iter_values(
+                (start..start + 100).map(|i| i.to_string()),
+            );
+            let keys = arrow::array::Int8Array::from_iter_values(0..100);
+            let dict: ArrayRef =
+                Arc::new(arrow::array::DictionaryArray::new(keys, Arc::new(values)));
+            let sort: ArrayRef =
+                Arc::new(Int32Array::from_iter_values(start..start + 100));
+            RecordBatch::try_from_iter([("a", sort), ("d", dict)])
+        };
+        let schema = batch(0)?.schema();
+        let limit = 10 * 1024 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let mut topk = TopK::try_new(
+            0,
+            Arc::clone(&schema),
+            vec![],
+            LexOrdering::from([PhysicalSortExpr::new_default(col("a", &schema)?)]),
+            200,
+            8192,
+            Arc::clone(&runtime),
+            &ExecutionPlanMetricsSet::new(),
+            make_topk_filter(),
+        )?;
+        topk.insert_batch(batch(0)?)?;
+        let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+        other.try_grow(limit - runtime.memory_pool.reserved())?;
+
+        let err = topk.insert_batch(batch(100)?).unwrap_err();
+        assert!(matches!(
+            err.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        // The copy failed, so both input batches are still stored
+        assert_eq!(topk.heap.store.len(), 2);
         Ok(())
     }
 
