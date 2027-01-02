@@ -705,19 +705,26 @@ impl Outputting {
         // The slices below share this batch's buffers: record rows and bytes
         // once here, and count each emitted slice in `output_batches`.
         context.baseline_metrics.record_output_bytes(&batch);
-        let (table_memory, next_stage) = match resume {
+        let (table_memory, is_replay, next_stage) = match resume {
             Some(aggregating) => (
                 aggregating.reservation_size(),
+                aggregating.replay_progress.is_some(),
                 Some(ExecutionStage::Aggregating(aggregating)),
             ),
-            None => (0, None),
+            None => (0, false, None),
         };
         let batch_memory = batch.get_array_memory_size();
         match reservation.try_resize(table_memory + batch_memory) {
             Ok(()) => {}
             Err(DataFusionError::ResourcesExhausted(_)) => {
                 // If we cannot hold the batch while slicing, hand it off whole.
-                reservation.try_resize(table_memory)?;
+                match reservation.try_resize(table_memory) {
+                    // Replay can skip its initial table reservation in `build()`,
+                    // making this resize a growth. The table was just spilled, so
+                    // only an empty table stays unreserved until the next batch.
+                    Err(DataFusionError::ResourcesExhausted(_)) if is_replay => {}
+                    result => result?,
+                }
                 timer.done();
                 context.baseline_metrics.record_output_batch();
                 emitter.emit(batch).await;
@@ -1055,6 +1062,43 @@ mod tests {
             sum_over_sorted_input(AggregateMode::Final, &["k"], single_key_batches())?;
         let limit = held_memory(&plan).await?;
         assert_resources_exhausted_under_limit(&plan, limit).await
+    }
+
+    /// The active group still exceeds the limit after the completed group is
+    /// emitted. A fully clustered input cannot spill and retry, so the refused
+    /// reservation must be returned.
+    #[tokio::test]
+    async fn memory_pressure_after_completed_group() -> Result<()> {
+        let (plan, state) = string_sum_final_plan()?;
+        let batch = concat_batches(
+            &state,
+            &[
+                padded_state_batch(&state, "a", 0, 1, 0, 1),
+                padded_state_batch(&state, "b", 0, 1, 32 * 1024, 1),
+            ],
+        )?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(24 * 1024));
+        let stream = ClusteredFinalAggregateStream::new_with_input_and_metrics(
+            &plan,
+            &Arc::new(TaskContext::default()),
+            0,
+            Box::pin(RecordBatchStreamAdapter::new(
+                state,
+                futures::stream::iter([Ok(batch)]),
+            )),
+            &GroupClusteringMode::Full,
+            BaselineMetrics::new(&plan.metrics, 0),
+            ClusteredAggregateTableMetrics::new(&plan, 0),
+            None,
+            MemoryConsumer::new("final").register(&pool),
+        )?
+        .into_stream();
+        let result = collect(stream).await;
+        assert!(
+            matches!(result, Err(DataFusionError::ResourcesExhausted(_))),
+            "expected ResourcesExhausted, got {result:?}"
+        );
+        Ok(())
     }
 
     /// The table stays small: only the incoming batch can exceed the limit.
@@ -1810,6 +1854,21 @@ mod tests {
         let (sums, _) =
             replay_with_refusals(&narrow_one_row, 1, 0..3, usize::MAX).await?;
         assert_eq!(sums, expected, "refused narrow initial requests 0..3");
+
+        // Mixed row widths reach the resizes after a spill and after an output.
+        let narrow = padded_state_batch(&state, "a", 0, 6, 0, 1);
+        let wide = padded_state_batch(&state, "z", 0, 3, 128 * 1024, 1);
+        for (batches, batch_size) in [([&narrow, &wide], 2), ([&wide, &narrow], 1)] {
+            let runs = [concat_batches(&state, batches)?];
+            let (expected, _) =
+                replay_with_refusals(&runs, batch_size, 0..0, usize::MAX).await?;
+            for refused in 1..=8 {
+                let (sums, _) =
+                    replay_with_refusals(&runs, batch_size, 0..refused, usize::MAX)
+                        .await?;
+                assert_eq!(sums, expected, "refused the first {refused} requests");
+            }
+        }
         Ok(())
     }
 
