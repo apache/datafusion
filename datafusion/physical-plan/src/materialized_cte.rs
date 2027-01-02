@@ -951,6 +951,12 @@ impl MaterializedCteScanExec {
         self.id
     }
 
+    /// The plan of the CTE body, or `None` if this scan is not bound to a
+    /// buffer that has it.
+    pub(crate) fn body(&self) -> Option<Arc<dyn ExecutionPlan>> {
+        self.buffer.as_ref()?.body.lock().clone()
+    }
+
     /// Whether [`Self::bind`] has been called on this scan.
     pub fn is_bound(&self) -> bool {
         self.buffer.is_some()
