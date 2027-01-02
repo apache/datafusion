@@ -569,6 +569,30 @@ pub(crate) fn any_file_has_nulls_in_sort_columns(
     false
 }
 
+/// The longest leading run of sort keys that are not floating-point columns.
+///
+/// Parquet min/max exclude NaN, so statistics cannot prove file order once a
+/// float key is reached (#28998) — but any non-float prefix before it still
+/// can, and a query on that prefix keeps its sort elimination. Returns an empty
+/// vec when the leading key is float or its type cannot be resolved. This is the
+/// file-group analogue of the row-group-level prefix
+/// `ParquetAccessPlan`/`num_columns_ordered_across_row_groups` already computes.
+fn float_free_prefix(
+    ordering: &LexOrdering,
+    schema: &SchemaRef,
+) -> Vec<PhysicalSortExpr> {
+    ordering
+        .iter()
+        .take_while(|sort_expr| {
+            sort_expr
+                .expr
+                .data_type(schema)
+                .is_ok_and(|dt| !NativeType::from(dt).is_float())
+        })
+        .cloned()
+        .collect()
+}
+
 /// Get the indices of columns in a projection if the projection is a simple
 /// list of columns.
 /// If there are any expressions other than columns, returns None.
@@ -623,20 +647,38 @@ pub(crate) fn is_ordering_valid_for_file_groups(
     })
 }
 
-/// Filters orderings to retain only those valid for all file groups,
+/// Retains each ordering's provable-sorted prefix across all file groups,
 /// verified via min/max statistics.
+///
+/// A float key cannot be proven ordered from Parquet statistics (#28998), so
+/// each ordering is first truncated to its [`float_free_prefix`]; the prefix is
+/// kept only if the statistics prove it sorted. Dropping the whole ordering on a
+/// float key would needlessly re-sort a query on a provable non-float leading
+/// key (e.g. `ORDER BY id` on a table declared `(id, f)`).
 pub(crate) fn validate_orderings(
     orderings: &[LexOrdering],
     schema: &SchemaRef,
     file_groups: &[FileGroup],
     projection: Option<&[usize]>,
 ) -> Vec<LexOrdering> {
+    // The NaN blind spot is a *cross-file* problem: a single file is internally
+    // sorted as declared (its NaN sorts correctly within it), so a float key is
+    // only unprovable once a group concatenates more than one file. Truncate to
+    // the float-free prefix only then; otherwise validate the ordering as declared.
+    let has_multi_file_group = file_groups
+        .iter()
+        .any(|group| partition_known_empty_files(group.iter()).0.len() > 1);
     orderings
         .iter()
-        .filter(|ordering| {
-            is_ordering_valid_for_file_groups(file_groups, ordering, schema, projection)
+        .filter_map(|ordering| {
+            let candidate = if has_multi_file_group {
+                LexOrdering::new(float_free_prefix(ordering, schema))?
+            } else {
+                ordering.clone()
+            };
+            is_ordering_valid_for_file_groups(file_groups, &candidate, schema, projection)
+                .then_some(candidate)
         })
-        .cloned()
         .collect()
 }
 
@@ -772,15 +814,15 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
 
-    fn file_with_stats(name: &str, min: f64, max: f64) -> PartitionedFile {
+    fn file_with_stats(name: &str, min: i64, max: i64) -> PartitionedFile {
         PartitionedFile::new(name.to_string(), 1024).with_statistics(Arc::new(
             Statistics {
                 num_rows: Precision::Exact(100),
                 total_byte_size: Precision::Exact(1024),
                 column_statistics: vec![ColumnStatistics {
                     null_count: Precision::Exact(0),
-                    min_value: Precision::Exact(ScalarValue::Float64(Some(min))),
-                    max_value: Precision::Exact(ScalarValue::Float64(Some(max))),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(min))),
+                    max_value: Precision::Exact(ScalarValue::Int64(Some(max))),
                     ..Default::default()
                 }],
             },
@@ -800,7 +842,7 @@ mod tests {
     fn exact_empty_files_are_ignored_and_preserved() {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
-            DataType::Float64,
+            DataType::Int64,
             false,
         )]));
         let sort_order = LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(
@@ -809,9 +851,9 @@ mod tests {
         .unwrap();
         let file_groups = vec![
             FileGroup::new(vec![
-                file_with_stats("high", 20.0, 29.0),
+                file_with_stats("high", 20, 29),
                 exact_empty_file("empty"),
-                file_with_stats("low", 0.0, 9.0),
+                file_with_stats("low", 0, 9),
             ]),
             FileGroup::new(vec![exact_empty_file("empty1"), exact_empty_file("empty2")]),
         ];
