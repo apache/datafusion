@@ -16,6 +16,7 @@ use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{Result, exec_err};
+use hashbrown::hash_table::HashTable;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -121,8 +122,11 @@ where
 {
     /// Should the output be StringView or BinaryView?
     output_type: OutputType,
-    /// Underlying hash set for each distinct value
-    map: hashbrown::hash_table::HashTable<Entry<V>>,
+    /// Distinct values of up to 12 bytes. They have their own table because their
+    /// entries hold the entire value, while longer values only need a location.
+    short: HashTable<Entry<[u64; 2], V>>,
+    /// Distinct values of more than 12 bytes
+    long: HashTable<Entry<Location, V>>,
     /// Hash table capacity to re-create the map with in [`Self::take`], so a
     /// map built with [`Self::with_capacity`] keeps its pre-allocation when it
     /// is emptied and reused
@@ -164,8 +168,9 @@ where
         Self::with_capacity(output_type, 0)
     }
 
-    /// Creates a map whose hash table is pre-allocated for `map_capacity`
-    /// entries.
+    /// Creates a map whose hash table for values of more than 12 bytes is
+    /// pre-allocated for `map_capacity` entries. The one for shorter values
+    /// starts empty, as pre-allocating both wastes memory if only one is used.
     ///
     /// Use this for the few long lived maps that are each expected to hold many
     /// values, such as the single map backing a `GROUP BY` on one string
@@ -173,7 +178,8 @@ where
     pub fn with_capacity(output_type: OutputType, map_capacity: usize) -> Self {
         Self {
             output_type,
-            map: hashbrown::hash_table::HashTable::with_capacity(map_capacity),
+            short: HashTable::new(),
+            long: HashTable::with_capacity(map_capacity),
             initial_map_capacity: map_capacity,
             views: Vec::new(),
             in_progress: Vec::new(),
@@ -331,9 +337,8 @@ where
         // Ensure lengths are equivalent
         assert_eq!(values.len(), self.hashes_buffer.len());
 
-        for i in 0..values.len() {
-            let view_u128 = input_views[i];
-            let hash = self.hashes_buffer[i];
+        for (i, &view_u128) in input_views.iter().enumerate() {
+            let hash = self.hashes_buffer[i] as u32;
 
             // handle null value via validity bitmap check
             if values.is_null(i) {
@@ -356,43 +361,16 @@ where
             let len = view_u128 as u32;
 
             // Check if value already exists
-            let maybe_payload = {
-                // Borrow completed and in_progress for comparison
-                let completed = &self.completed;
-                let in_progress = &self.in_progress;
-
-                self.map
-                    .find(hash, |header| {
-                        if header.hash != hash || header.view as u32 != len {
-                            return false;
-                        }
-
-                        // Fast path: inline strings can be compared directly
-                        if len <= 12 {
-                            return header.view == view_u128;
-                        }
-
-                        // For larger strings: first compare the 4-byte prefix
-                        let stored_prefix = (header.view >> 32) as u32;
-                        let input_prefix = (view_u128 >> 32) as u32;
-                        if stored_prefix != input_prefix {
-                            return false;
-                        }
-
-                        // Prefix matched - compare full bytes
-                        let byte_view = ByteView::from(header.view);
-                        let stored_len = byte_view.length as usize;
-                        let buffer_index = byte_view.buffer_index as usize;
-                        let offset = byte_view.offset as usize;
-
-                        let stored_value = if buffer_index < completed.len() {
-                            &completed[buffer_index].as_slice()
-                                [offset..offset + stored_len]
-                        } else {
-                            &in_progress[offset..offset + stored_len]
-                        };
-                        let input_value: &[u8] = values.value(i).as_ref();
-                        stored_value == input_value
+            let maybe_payload = if len <= 12 {
+                let view = split_view(view_u128);
+                self.short
+                    .find(table_hash(hash), |entry| entry.key == view)
+                    .map(|entry| entry.payload)
+            } else {
+                let value: &[u8] = values.value(i).as_ref();
+                self.long
+                    .find(table_hash(hash), |entry| {
+                        entry.hash == hash && self.stored_value(entry.key) == value
                     })
                     .map(|entry| entry.payload)
             };
@@ -404,7 +382,7 @@ where
                 continue;
             } else {
                 // no existing value, make a new one
-                let (new_view, payload) = if len <= 12 {
+                if len <= 12 {
                     // Inline path: bytes are already packed in view_u128.
                     // The inline ByteView format is [len:u32 LE][data:12 bytes zero-padded],
                     // so extracting bytes from the u128 avoids a round-trip through
@@ -417,25 +395,31 @@ where
                     //
                     // SAFETY: view_u128 was a valid view, and the enclosing `len <= 12`
                     // ensures it is inline
-                    let new_view = unsafe { self.append_inline_view(view_u128) };
-                    (new_view, payload)
+                    unsafe { self.append_inline_view(view_u128) };
+                    let key = split_view(view_u128);
+                    insert_new(&mut self.short, Entry { key, hash, payload });
+                    payload
                 } else {
                     let value: &[u8] = values.value(i).as_ref();
                     let payload = make_payload_fn(Some(value));
-                    let new_view = self.append_value(value);
-                    (new_view, payload)
-                };
-
-                let new_header = Entry {
-                    view: new_view,
-                    hash,
-                    payload,
-                };
-
-                self.map.insert_unique(hash, new_header, |h| h.hash);
-                payload
+                    let key = self.append_value(value);
+                    insert_new(&mut self.long, Entry { key, hash, payload });
+                    payload
+                }
             };
             observe_payload_fn(Some(payload));
+        }
+    }
+
+    /// Returns the value of more than 12 bytes stored at `location`
+    #[inline]
+    fn stored_value(&self, location: Location) -> &[u8] {
+        let (offset, len) = (location.offset(), location.len());
+        match self.completed.get(location.buffer_index()) {
+            Some(buffer) if len == Location::WHOLE_BUFFER => buffer,
+            Some(buffer) => &buffer.as_slice()[offset..offset + len],
+            None if len == Location::WHOLE_BUFFER => &self.in_progress,
+            None => &self.in_progress[offset..offset + len],
         }
     }
 
@@ -548,35 +532,28 @@ where
     /// `[buffer_index, offset]` into the `completed`/`in_progress` buffers,
     /// which is unsound for any view that didn't originate from a real
     /// allocation in those buffers.
-    unsafe fn append_inline_view(&mut self, view: u128) -> u128 {
+    unsafe fn append_inline_view(&mut self, view: u128) {
         self.views.push(view);
-        view
     }
 
-    /// Append a value to our buffers and return the view pointing to it
-    fn append_value(&mut self, value: &[u8]) -> u128 {
-        let len = value.len();
-        let view = if len <= 12 {
-            make_view(value, 0, 0)
-        } else {
-            // Ensure buffer is big enough
-            if self.in_progress.len() + len > BYTE_VIEW_MAX_BLOCK_SIZE {
-                let flushed = std::mem::replace(
-                    &mut self.in_progress,
-                    Vec::with_capacity(BYTE_VIEW_MAX_BLOCK_SIZE),
-                );
-                self.completed.push(Buffer::from_vec(flushed));
-            }
+    /// Append a value of more than 12 bytes to our buffers and return where it is
+    fn append_value(&mut self, value: &[u8]) -> Location {
+        // Ensure buffer is big enough
+        if self.in_progress.len() + value.len() > BYTE_VIEW_MAX_BLOCK_SIZE {
+            let flushed = std::mem::replace(
+                &mut self.in_progress,
+                Vec::with_capacity(BYTE_VIEW_MAX_BLOCK_SIZE),
+            );
+            self.completed.push(Buffer::from_vec(flushed));
+        }
 
-            let buffer_index = self.completed.len() as u32;
-            let offset = self.in_progress.len() as u32;
-            self.in_progress.extend_from_slice(value);
+        let buffer_index = self.completed.len();
+        let offset = self.in_progress.len();
+        self.in_progress.extend_from_slice(value);
 
-            make_view(value, buffer_index, offset)
-        };
-
-        self.views.push(view);
-        view
+        self.views
+            .push(make_view(value, buffer_index as u32, offset as u32));
+        Location::new(buffer_index, offset, value.len())
     }
 
     /// Total number of entries (including null, if present)
@@ -586,12 +563,12 @@ where
 
     /// Is the set empty?
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty() && self.null.is_none()
+        self.short.is_empty() && self.long.is_empty() && self.null.is_none()
     }
 
     /// Number of non null entries
     pub fn non_null_len(&self) -> usize {
-        self.map.len()
+        self.short.len() + self.long.len()
     }
 
     /// Return the total size, in bytes, of memory used to store the data in
@@ -602,9 +579,9 @@ where
         //
         // `HashTable::allocation_size` reports the whole hashbrown allocation,
         // which is the entry array plus the control bytes plus the trailing
-        // group, so it is larger than `capacity() * size_of::<Entry<V>>()`. It
-        // is a constant time layout calculation, not a walk of the table.
-        let map_size = self.map.allocation_size();
+        // group, so it is larger than `capacity()` times the entry size. It
+        // is a constant time layout calculation, not a walk of the tables.
+        let map_size = self.short.allocation_size() + self.long.allocation_size();
         let views_size = self.views.allocated_size();
         let in_progress_size = self.in_progress.allocated_size();
         let completed_size = self.completed.allocated_size()
@@ -624,8 +601,8 @@ where
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArrowBytesMap")
-            .field("map", &"<map>")
-            .field("map_allocation_size", &self.map.allocation_size())
+            .field("short_allocation_size", &self.short.allocation_size())
+            .field("long_allocation_size", &self.long.allocation_size())
             .field("views_len", &self.views.len())
             .field("completed_buffers", &self.completed.len())
             .field("random_state", &self.random_state)
@@ -634,26 +611,81 @@ where
     }
 }
 
-/// Entry in the hash table -- see [`ArrowBytesViewMap`] for more details
-///
-/// Stores the view pointing to our internal buffers, eliminating the need
-/// for a separate builder index. For inline strings (<=12 bytes), the view
-/// contains the entire value. For out-of-line strings, the view contains
-/// buffer_index and offset pointing directly to our storage.
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
-struct Entry<V>
-where
-    V: Debug + PartialEq + Eq + Clone + Copy + Default,
-{
-    /// The u128 view pointing to our internal buffers. For inline strings,
-    /// this contains the complete value. For larger strings, this contains
-    /// the buffer_index/offset into our completed/in_progress buffers.
-    view: u128,
+/// Entry in a hash table -- see [`ArrowBytesViewMap`] for more details
+struct Entry<K, V> {
+    /// For values of up to 12 bytes the view, which contains the entire value. It
+    /// is split in two because the alignment of `u128` would make the entry 32
+    /// instead of 24 bytes. For longer values the [`Location`].
+    key: K,
 
-    hash: u64,
+    hash: u32,
 
     /// value stored by the entry
     payload: V,
+}
+
+/// Buffer index, offset and length of a stored value, packed into 8 bytes to
+/// keep [`Entry`] small
+#[derive(Clone, Copy)]
+struct Location(u64);
+
+impl Location {
+    const BITS: u32 = {
+        assert!(BYTE_VIEW_MAX_BLOCK_SIZE.is_power_of_two());
+        BYTE_VIEW_MAX_BLOCK_SIZE.trailing_zeros()
+    };
+    const MASK: u64 = (1 << Self::BITS) - 1;
+    /// Length of all values that are too long for the packed length. Such a value
+    /// does not share its buffer with other values.
+    const WHOLE_BUFFER: usize = Self::MASK as usize;
+
+    #[inline]
+    fn new(buffer_index: usize, offset: usize, len: usize) -> Self {
+        let buffer_index = buffer_index as u64;
+        assert!(buffer_index < 1 << (u64::BITS - 2 * Self::BITS));
+        let len = len.min(Self::WHOLE_BUFFER) as u64;
+        Self((((buffer_index << Self::BITS) | offset as u64) << Self::BITS) | len)
+    }
+
+    #[inline]
+    fn buffer_index(self) -> usize {
+        (self.0 >> (2 * Self::BITS)) as usize
+    }
+
+    #[inline]
+    fn offset(self) -> usize {
+        ((self.0 >> Self::BITS) & Self::MASK) as usize
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        (self.0 & Self::MASK) as usize
+    }
+}
+
+#[inline]
+fn split_view(view: u128) -> [u64; 2] {
+    [view as u64, (view >> 64) as u64]
+}
+
+/// Hash tables pick a bucket with the lowest bits of the hash and compare the
+/// highest 7 bits before they look at an entry. Entries only store 32 bits, so
+/// use them for both.
+#[inline]
+fn table_hash(hash: u32) -> u64 {
+    ((hash as u64) << 32) | hash as u64
+}
+
+/// Inserts an entry whose value is not in `table` yet
+#[inline(always)]
+fn insert_new<K, V>(table: &mut HashTable<Entry<K, V>>, entry: Entry<K, V>) {
+    // Cheaper than growing from nothing, which adds up with one set per group
+    if table.capacity() == 0 {
+        *table = HashTable::with_capacity(1);
+    }
+    table.insert_unique(table_hash(entry.hash), entry, |entry| {
+        table_hash(entry.hash)
+    });
 }
 
 #[cfg(test)]
@@ -860,8 +892,8 @@ mod tests {
     fn map_new_does_not_allocate() {
         let map = ArrowBytesViewMap::<()>::new(OutputType::Utf8View);
 
-        assert_eq!(map.map.capacity(), 0);
-        assert_eq!(map.map.allocation_size(), 0);
+        assert_eq!(map.long.capacity(), 0);
+        assert_eq!(map.long.allocation_size(), 0);
         assert_eq!(map.size(), 0);
     }
 
@@ -872,13 +904,13 @@ mod tests {
             INITIAL_MAP_CAPACITY,
         );
 
-        assert!(map.map.capacity() >= INITIAL_MAP_CAPACITY);
-        assert_eq!(map.size(), map.map.allocation_size());
+        assert!(map.long.capacity() >= INITIAL_MAP_CAPACITY);
+        assert_eq!(map.size(), map.long.allocation_size());
 
         // Before this accounting was corrected the map reported exactly
         // `capacity() * size_of::<Entry<V>>()`, which leaves out the control
         // bytes and undercounts the real allocation by roughly half.
-        let lower_bound = min_table_bytes::<Entry<()>>(map.map.capacity());
+        let lower_bound = min_table_bytes::<Entry<Location, ()>>(map.long.capacity());
         assert!(
             map.size() >= lower_bound,
             "expected {} to be at least {lower_bound}",
@@ -890,11 +922,17 @@ mod tests {
             map.size()
         );
         assert!(
-            map.size() > map.map.capacity() * size_of::<Entry<()>>(),
+            map.size() > map.long.capacity() * size_of::<Entry<Location, ()>>(),
             "expected {} to exceed {}",
             map.size(),
-            map.map.capacity() * size_of::<Entry<()>>()
+            map.long.capacity() * size_of::<Entry<Location, ()>>()
         );
+    }
+
+    #[test]
+    fn entries_are_small() {
+        assert_eq!(size_of::<Entry<[u64; 2], u32>>(), 24);
+        assert_eq!(size_of::<Entry<Location, u32>>(), 16);
     }
 
     #[test]
@@ -903,13 +941,13 @@ mod tests {
             OutputType::Utf8View,
             INITIAL_MAP_CAPACITY,
         );
-        let capacity = preallocated.map.capacity();
+        let capacity = preallocated.long.capacity();
         preallocated.take();
-        assert_eq!(preallocated.map.capacity(), capacity);
+        assert_eq!(preallocated.long.capacity(), capacity);
 
         let mut lazy = ArrowBytesViewMap::<()>::new(OutputType::Utf8View);
         lazy.take();
-        assert_eq!(lazy.map.capacity(), 0);
+        assert_eq!(lazy.long.capacity(), 0);
     }
 
     #[test]
@@ -923,7 +961,7 @@ mod tests {
         ));
         map.insert_if_new(&values, |_| (), |_| ());
 
-        let warm_size = map.map.allocation_size();
+        let warm_size = map.long.allocation_size();
         assert!(warm_size > 0);
 
         // `take` deliberately keeps the map warm, so it does not release the
@@ -931,12 +969,12 @@ mod tests {
         map.take();
         let taken_size = map.size();
         assert!(
-            taken_size >= min_table_bytes::<Entry<()>>(INITIAL_MAP_CAPACITY),
+            taken_size >= min_table_bytes::<Entry<Location, ()>>(INITIAL_MAP_CAPACITY),
             "expected take to retain the warm up allocation, got {taken_size}"
         );
 
         map.clear_and_release();
-        assert_eq!(map.map.allocation_size(), 0);
+        assert_eq!(map.long.allocation_size(), 0);
         let released_size = map.size();
         assert!(
             released_size < 128,
@@ -946,7 +984,7 @@ mod tests {
         // The configured capacity survives, so the map warms back up when it is
         // emitted from again.
         map.take();
-        assert!(map.map.capacity() >= INITIAL_MAP_CAPACITY);
+        assert!(map.long.capacity() >= INITIAL_MAP_CAPACITY);
     }
 
     #[test]
@@ -979,7 +1017,7 @@ mod tests {
                 .any(|buffer| buffer.capacity() > buffer.len())
         );
 
-        let expected_size = map.map.allocation_size()
+        let expected_size = map.long.allocation_size()
             + map.views.allocated_size()
             + map.in_progress.allocated_size()
             + map.completed.allocated_size()
@@ -988,7 +1026,7 @@ mod tests {
         assert_eq!(map.size(), expected_size);
 
         // Verify the retained-capacity delta independently from the production formula.
-        let legacy_size = map.map.allocation_size()
+        let legacy_size = map.long.allocation_size()
             + map.views.len() * size_of::<u128>()
             + map.in_progress.capacity()
             + map.completed.iter().map(Buffer::len).sum::<usize>()
@@ -1148,5 +1186,43 @@ mod tests {
             "bcdefghijklmnop1234567",
         ]));
         assert_eq!(&test_map.into_array(), &expected_output);
+    }
+
+    /// Values around the inline limit, some of which only differ in trailing zero
+    /// bytes, in batches that make both hash tables grow
+    #[test]
+    fn test_map_mixed_lengths() {
+        let strings: Vec<_> = (0..5_000usize)
+            .flat_map(|i| {
+                [
+                    i.to_string(),
+                    format!("{i}\0"),
+                    format!("{i:0>12}"),
+                    format!("{i:0>13}"),
+                    format!("same prefix {i}"),
+                ]
+            })
+            .collect();
+        let mut test_map = TestMap::new();
+        for batch in strings.chunks(777) {
+            let batch: Vec<_> = batch.iter().map(|s| Some(s.as_str())).collect();
+            test_map.insert(&batch);
+            test_map.insert(&batch);
+        }
+        test_map.into_array();
+    }
+
+    /// Values whose length does not fit into a [`Location`]
+    #[test]
+    fn test_map_huge_values() {
+        let huge = "a".repeat(Location::WHOLE_BUFFER + 2);
+        let mut test_map = TestMap::new();
+        for _ in 0..2 {
+            for len in (Location::WHOLE_BUFFER - 1..=huge.len()).rev() {
+                test_map.insert(&[Some("a long but not huge value"), Some(&huge[..len])]);
+            }
+        }
+        assert_eq!(test_map.map.len(), 5);
+        test_map.into_array();
     }
 }
