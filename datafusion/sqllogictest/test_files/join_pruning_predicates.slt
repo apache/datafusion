@@ -309,6 +309,50 @@ ON l.k = r.k AND l.x / r.x > 1000.0;
 3 3
 4 2
 
+# Dividing two infinities and multiplying a zero by an infinity both give NaN, which is
+# greater or less than all other values, depending on its sign. The sign depends on the
+# CPU, so the queries below match NaN with either sign, and nothing else.
+statement ok
+COPY (VALUES (1, 1, '-Infinity'), (1, 2, '-1.0'), (1, 3, '-0.0'))
+TO 'test_files/scratch/join_pruning_predicates/infinity_a.csv' STORED AS CSV;
+
+statement ok
+COPY (VALUES (1, 1, '3.0'), (1, 2, '4.0'), (1, 3, '5.0'), (1, 4, '6.0'), (1, 5, 'Infinity'))
+TO 'test_files/scratch/join_pruning_predicates/infinity_b.csv' STORED AS CSV;
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE infinity_a (k INT, id INT, x DOUBLE)
+STORED AS CSV WITH ORDER (x ASC)
+LOCATION 'test_files/scratch/join_pruning_predicates/infinity_a.csv'
+OPTIONS ('format.has_header' 'true');
+
+statement ok
+CREATE UNBOUNDED EXTERNAL TABLE infinity_b (k INT, id INT, x DOUBLE)
+STORED AS CSV WITH ORDER (x ASC)
+LOCATION 'test_files/scratch/join_pruning_predicates/infinity_b.csv'
+OPTIONS ('format.has_header' 'true');
+
+query II rowsort
+SELECT l.id, r.id FROM infinity_a l JOIN infinity_b r
+ON l.k = r.k AND (l.x / r.x > 0.0 OR l.x / -r.x < 0.0);
+----
+1 5
+
+query II rowsort
+SELECT l.id, r.id FROM infinity_a l JOIN infinity_b r
+ON l.k = r.k AND (l.x * r.x > 0.0 OR l.x * -r.x < 0.0);
+----
+3 5
+
+# NaN is never between two values, so the infinite left row can be dropped.
+query TT
+EXPLAIN ANALYZE
+SELECT l.id FROM infinity_a l LEFT ANTI JOIN infinity_b r
+ON l.k = r.k AND l.x / r.x >= 0.9 AND l.x / r.x <= 1.1
+LIMIT 1;
+----
+<slt:ignore>SymmetricHashJoinExec<slt:ignore>left_input_batches=1,<slt:ignore>
+
 # Timestamps and the interval use different units. Since r.ts descends from
 # 00:00:10, the left row at 00:00:10 cannot match, while the one at 00:00:05
 # matches every right row, including the last one at the inclusive boundary.

@@ -1559,7 +1559,9 @@ impl OneSideHashJoiner {
         // NULL and NaN do not bound an interval, so a prefix that ends with one proves
         // nothing even if a longer one does.
         let is_bound = |value: &ScalarValue| -> Result<bool> {
-            Ok(!Interval::try_new(value.clone(), value.clone())?.is_unbounded())
+            let interval = Interval::try_new(value.clone(), value.clone())?;
+            // An infinity leaves only one endpoint unbounded.
+            Ok(!interval.lower().is_null() || !interval.upper().is_null())
         };
         // Skip evaluating the whole buffer if nothing is likely to be dropped.
         if self.last_prune_length == 0
@@ -2343,6 +2345,8 @@ mod tests {
             (some(&long), ge, asc_last, 8),
             (some(&long[..7]), ge, asc_last, 7),
             (some(&[-inf, -inf, 7.0, inf, nan]), ge, asc_last, 3),
+            (some(&[-inf, -inf]), ge, asc_last, 2),
+            (some(&[inf]), le, desc_last, 1),
             (some(&[9.0, 8.0, 7.0]), le, desc_last, 2),
             (some(&[nan, nan, inf, 8.0, 7.0]), le, desc_last, 4),
             // Both zeros are equal, so they can be stored in any order.
