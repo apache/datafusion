@@ -4759,6 +4759,7 @@ dependencies = [
  "brotli",
  "bytes",
  "chrono",
+ "crc32fast",
  "flate2",
  "futures",
  "half",
