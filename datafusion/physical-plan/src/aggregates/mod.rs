@@ -3057,6 +3057,12 @@ fn get_aggregate_expr_req(
         return None;
     }
 
+    // For ordered-set aggregates, `WITHIN GROUP (ORDER BY ...)` is a parameter
+    // of the function, which orders its own input. It requires nothing here.
+    if aggr_expr.fun().supports_within_group_clause() {
+        return None;
+    }
+
     match aggr_expr.order_sensitivity() {
         AggregateOrderSensitivity::Insensitive => return None,
         AggregateOrderSensitivity::HardRequirement => {}
@@ -3190,19 +3196,20 @@ pub fn get_finer_aggregate_exprs_requirement(
                     } else {
                         requirement = Some(aggr_req);
                     }
-                } else if forward_finer.is_some() {
-                    requirement = Some(aggr_req);
-                } else {
-                    // Neither the existing requirement nor the current aggregate
-                    // requirement satisfy the other (forward or reverse), this
-                    // means they are conflicting. This is a problem only for hard
-                    // requirements. Unsatisfied soft requirements can be ignored.
-                    if !include_soft_requirement {
-                        return not_impl_err!(
-                            "Conflicting ordering requirements in aggregate functions is not supported"
-                        );
-                    }
+                    continue;
                 }
+            }
+            // The aggregate cannot be reversed to fit (or has no reverse
+            // expression), so its forward requirement is the only option.
+            if forward_finer.is_some() {
+                requirement = Some(aggr_req);
+            } else if !include_soft_requirement {
+                // Neither the existing requirement nor the current one satisfy
+                // the other, so they are conflicting. This is a problem only for
+                // hard requirements. Unsatisfied soft requirements are ignored.
+                return not_impl_err!(
+                    "Conflicting ordering requirements in aggregate functions is not supported"
+                );
             }
         }
     }

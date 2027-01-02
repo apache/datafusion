@@ -14,8 +14,8 @@ use std::sync::{
 };
 
 use arrow::array::{
-    Array, AsArray, Int32Array, PrimitiveArray, StringArray, StructArray, UInt64Array,
-    record_batch, types::UInt64Type,
+    Array, AsArray, Int32Array, Int64Array, PrimitiveArray, StringArray, StructArray,
+    UInt64Array, record_batch, types::UInt64Type,
 };
 use arrow::datatypes::{Fields, Metadata, Schema};
 use arrow_schema::FieldRef;
@@ -43,10 +43,12 @@ use datafusion_common::{cast::as_primitive_array, exec_err};
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::{
     AggregateUDFImpl, Expr, GroupsAccumulator, LogicalPlanBuilder, SimpleAggregateUDF,
-    WindowFunctionDefinition, col, create_udaf, function::AccumulatorArgs,
+    WindowFunctionDefinition, col, create_udaf,
+    function::{AccumulatorArgs, StateFieldsArgs},
 };
 use datafusion_functions_aggregate::average::AvgAccumulator;
 use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
+use datafusion_functions_aggregate::nth_value::nth_value_udaf;
 use datafusion_functions_aggregate::sum::sum_udaf;
 
 /// Test to show the contents of the setup
@@ -1256,5 +1258,100 @@ async fn test_metadata_based_aggregate_as_window() -> Result<()> {
 
     assert_eq!(expected, actual[0]);
 
+    Ok(())
+}
+
+/// `nth_value` without a reverse expression: its `ORDER BY` can only be
+/// satisfied by sorting the input in the requested direction.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NthValueNoReverse(Arc<AggregateUDF>);
+
+impl AggregateUDFImpl for NthValueNoReverse {
+    fn name(&self) -> &str {
+        "nth_value_no_reverse"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.0.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.0.return_type(arg_types)
+    }
+
+    fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.0.accumulator(acc_args)
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        self.0.state_fields(args)
+    }
+}
+
+fn nth_value_no_reverse_context() -> Result<SessionContext> {
+    let ctx = SessionContext::new();
+    let batch = RecordBatch::try_from_iter([
+        ("ts", Arc::new(Int64Array::from(vec![3, 1, 2])) as ArrayRef),
+        (
+            "v",
+            Arc::new(Int64Array::from(vec![30, 10, 20])) as ArrayRef,
+        ),
+    ])?;
+    ctx.register_batch("t", batch)?;
+    ctx.register_udaf(AggregateUDF::new_from_impl(NthValueNoReverse(
+        nth_value_udaf(),
+    )));
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn test_ordered_udaf_without_reverse_expr_sorts_input() -> Result<()> {
+    let ctx = nth_value_no_reverse_context()?;
+
+    let sql = "SELECT nth_value_no_reverse(v, 1 ORDER BY ts) AS first_v FROM t";
+    let actual = plan_and_collect(&ctx, sql).await?;
+
+    insta::assert_snapshot!(batches_to_string(&actual), @r"
+    +---------+
+    | first_v |
+    +---------+
+    | 10      |
+    +---------+
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ordered_udaf_without_reverse_expr_conflicting_order() -> Result<()> {
+    let ctx = nth_value_no_reverse_context()?;
+
+    let sql = "SELECT nth_value_no_reverse(v, 1 ORDER BY ts), \
+               nth_value_no_reverse(v, 1 ORDER BY v DESC) FROM t";
+    let err = plan_and_collect(&ctx, sql).await.unwrap_err();
+
+    assert_contains!(
+        err.to_string(),
+        "Conflicting ordering requirements in aggregate functions is not supported"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ordered_udaf_with_ordered_set_aggregate() -> Result<()> {
+    let ctx = nth_value_no_reverse_context()?;
+
+    // `WITHIN GROUP` orders the percentile's own values, so it does not
+    // conflict with the ordering the other aggregate needs from the input.
+    let sql = "SELECT nth_value_no_reverse(v, 1 ORDER BY ts) AS first_v, \
+               percentile_cont(0.0) WITHIN GROUP (ORDER BY v DESC) AS max_v FROM t";
+    let actual = plan_and_collect(&ctx, sql).await?;
+
+    insta::assert_snapshot!(batches_to_string(&actual), @r"
+    +---------+-------+
+    | first_v | max_v |
+    +---------+-------+
+    | 10      | 30.0  |
+    +---------+-------+
+    ");
     Ok(())
 }
