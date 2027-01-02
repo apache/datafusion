@@ -6,19 +6,21 @@ use std::fmt::Debug;
 use std::mem::size_of_val;
 use std::sync::Arc;
 
-use arrow::array::{Array, Float16Array};
-use arrow::compute::{filter, is_not_null};
+use arrow::array::{Array, BooleanArray, Float16Array, ListArray, UInt64Array};
+use arrow::buffer::OffsetBuffer;
+use arrow::compute::{cast, filter, is_not_null};
 use arrow::datatypes::FieldRef;
 use arrow::{
-    array::{ArrayRef, Float32Array, Float64Array},
+    array::{ArrayRef, Float32Array, Float64Array, Float64Builder},
     datatypes::{DataType, Field},
 };
+use datafusion_common::cast::{as_float64_array, as_list_array};
 use datafusion_common::types::{NativeType, logical_float64};
+use datafusion_common::utils::get_row_at_idx;
 use datafusion_common::{
-    Result, ScalarValue, downcast_value, internal_err, not_impl_err, plan_datafusion_err,
-    plan_err,
+    Result, ScalarValue, downcast_value, exec_datafusion_err, internal_err, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
-use datafusion_expr::DistinctHandling;
 use datafusion_expr::expr::{AggregateFunction, Sort};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
@@ -26,7 +28,13 @@ use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Coercion, Documentation, Expr, Signature,
     TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion_functions_aggregate_common::tdigest::{DEFAULT_MAX_SIZE, TDigest};
+use datafusion_expr::{DistinctHandling, EmitTo, GroupsAccumulator};
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::{
+    VecAllocExt, accumulate::accumulate, nulls::filtered_null_mask,
+};
+use datafusion_functions_aggregate_common::tdigest::{
+    Centroid, DEFAULT_MAX_SIZE, TDigest,
+};
 use datafusion_macros::user_doc;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
@@ -294,6 +302,22 @@ impl AggregateUDFImpl for ApproxPercentileCont {
         Ok(Box::new(self.create_accumulator(&acc_args)?))
     }
 
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        // Column percentiles and invalid arguments stay on the adapter
+        !args.is_distinct
+            && self
+                .create_accumulator(&args)
+                .is_ok_and(|acc| !acc.percentile.is_col_ref())
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        let acc = self.create_accumulator(&args)?;
+        Ok(Box::new(ApproxPercentileGroupsAccumulator::new(acc)))
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         // Defensive: the public signature already restricts callers to 2 or 3
         // arguments. This guards against aggregate planning accidentally
@@ -370,12 +394,7 @@ impl ApproxPercentileAccumulator {
     }
 
     fn flush(&mut self) {
-        if !self.buffer.is_empty() {
-            // Free the buffer so idle groups don't keep its capacity
-            let mut values = std::mem::take(&mut self.buffer);
-            values.sort_unstable_by(f64::total_cmp);
-            self.digest = self.digest.merge_sorted_f64(&values);
-        }
+        flush_buffer(&mut self.digest, &mut self.buffer);
     }
 
     // pub(crate) for approx_percentile_cont_with_weight
@@ -498,18 +517,240 @@ impl Accumulator for ApproxPercentileAccumulator {
     }
 }
 
+fn flush_buffer(digest: &mut TDigest, buffer: &mut Vec<f64>) {
+    if !buffer.is_empty() {
+        // Free the buffer so idle groups don't keep its capacity
+        let mut values = std::mem::take(buffer);
+        values.sort_unstable_by(f64::total_cmp);
+        *digest = digest.merge_sorted_f64(&values);
+    }
+}
+
+#[derive(Debug)]
+struct GroupDigest {
+    digest: TDigest,
+    buffer: Vec<f64>,
+}
+
+impl GroupDigest {
+    fn heap_size(&self) -> usize {
+        self.digest.size() - size_of::<TDigest>() + self.buffer.allocated_size()
+    }
+
+    fn flush(&mut self) {
+        flush_buffer(&mut self.digest, &mut self.buffer);
+    }
+
+    fn into_digest(mut self) -> TDigest {
+        self.flush();
+        self.digest
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ApproxPercentileGroupsAccumulator {
+    groups: Vec<GroupDigest>,
+    heap_bytes: usize,
+    percentile: PercentileParam,
+    max_size: usize,
+    return_type: DataType,
+}
+
+impl ApproxPercentileGroupsAccumulator {
+    pub(crate) fn new(acc: ApproxPercentileAccumulator) -> Self {
+        Self {
+            groups: Vec::new(),
+            heap_bytes: 0,
+            max_size: acc.max_size(),
+            percentile: acc.percentile,
+            return_type: acc.return_type,
+        }
+    }
+
+    fn ensure_groups(&mut self, total_num_groups: usize) {
+        assert!(total_num_groups >= self.groups.len());
+        self.groups.resize_with(total_num_groups, || GroupDigest {
+            digest: TDigest::new(self.max_size),
+            buffer: Vec::new(),
+        });
+    }
+
+    /// Applies `f` to a group and tracks its heap size, so `size` stays O(1)
+    fn update(&mut self, group_index: usize, f: impl FnOnce(&mut GroupDigest)) {
+        let group = &mut self.groups[group_index];
+        self.heap_bytes -= group.heap_size();
+        f(group);
+        self.heap_bytes += group.heap_size();
+    }
+
+    /// Called after a whole batch so that each group merges at most once
+    fn flush_full(&mut self, group_indices: &[usize]) {
+        for &i in group_indices {
+            if self.groups[i].buffer.len() >= BUFFER_SIZE {
+                self.update(i, GroupDigest::flush);
+            }
+        }
+    }
+
+    fn take_groups(&mut self, emit_to: EmitTo) -> Vec<GroupDigest> {
+        let groups = emit_to.take_needed(&mut self.groups);
+        self.heap_bytes -= groups.iter().map(GroupDigest::heap_size).sum::<usize>();
+        groups
+    }
+
+    /// Same layout as [`TDigest::to_scalar_state`], without a `ScalarValue` per centroid
+    fn build_state(&self, digests: &[TDigest]) -> Result<Vec<ArrayRef>> {
+        let column = |f: fn(&TDigest) -> f64| -> ArrayRef {
+            Arc::new(Float64Array::from_iter_values(digests.iter().map(f)))
+        };
+        let lengths = digests.iter().map(|d| 2 * d.centroids().len());
+        let offsets = OffsetBuffer::<i32>::try_from_lengths(lengths)
+            .map_err(|e| exec_datafusion_err!("TDigest state offsets: {e}"))?;
+        let mut centroids = Vec::with_capacity(offsets.last() as usize);
+        for c in digests.iter().flat_map(TDigest::centroids) {
+            centroids.extend([c.mean(), c.weight()]);
+        }
+        let centroids = ListArray::new(
+            Arc::new(Field::new_list_field(DataType::Float64, true)),
+            offsets,
+            Arc::new(Float64Array::from(centroids)),
+            None,
+        );
+        Ok(vec![
+            Arc::new(UInt64Array::from_iter_values(
+                digests.iter().map(|d| d.max_size() as u64),
+            )),
+            column(TDigest::sum),
+            column(TDigest::count),
+            column(TDigest::max),
+            column(TDigest::min),
+            Arc::new(centroids),
+            ScalarValue::Float64(Some(self.percentile.get()?))
+                .to_array_of_size(digests.len())?,
+        ])
+    }
+}
+
+impl GroupsAccumulator for ApproxPercentileGroupsAccumulator {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.ensure_groups(total_num_groups);
+        let values = cast(&values[0], &DataType::Float64)?;
+        accumulate(
+            group_indices,
+            as_float64_array(&values)?,
+            opt_filter,
+            |i, v| self.update(i, |group| group.buffer.push(v)),
+        );
+        self.flush_full(group_indices);
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.ensure_groups(total_num_groups);
+        let lists = as_list_array(&values[STATE_PERCENTILE_IDX - 1])?;
+        let centroids = as_float64_array(lists.values())?.values();
+        let offsets = lists.value_offsets();
+        let mut rows = Vec::new();
+        for (row, &i) in group_indices.iter().enumerate() {
+            // `convert_to_state` emits at most one value per row
+            match &centroids[offsets[row] as usize..offsets[row + 1] as usize] {
+                // Merging only empty digests would reset `max_size`
+                [] => {}
+                &[v, 1.0] => self.update(i, |group| group.buffer.push(v)),
+                _ => rows.push(row),
+            }
+        }
+
+        // Merging a group's digests one by one loses accuracy
+        rows.sort_by_key(|&row| group_indices[row]);
+        for rows in rows.chunk_by(|&a, &b| group_indices[a] == group_indices[b]) {
+            let digests = rows
+                .iter()
+                .map(|&row| {
+                    let state = get_row_at_idx(&values[..STATE_PERCENTILE_IDX], row)?;
+                    Ok(TDigest::from_scalar_state(&state))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.update(group_indices[rows[0]], |group| {
+                group.flush();
+                group.digest =
+                    TDigest::merge_digests(digests.iter().chain([&group.digest]));
+            });
+        }
+        self.flush_full(group_indices);
+        Ok(())
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let percentile = self.percentile.effective_percentile()?;
+        let groups = self.take_groups(emit_to);
+        // Collecting from `into_iter` would reuse the larger `groups` allocation
+        let mut values = Float64Builder::with_capacity(groups.len());
+        for d in groups.into_iter().map(GroupDigest::into_digest) {
+            values.append_option(
+                (d.count() > 0.0).then(|| d.estimate_quantile(percentile)),
+            );
+        }
+        Ok(cast(&values.finish(), &self.return_type)?)
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let groups = self.take_groups(emit_to).into_iter();
+        let digests: Vec<_> = groups.map(GroupDigest::into_digest).collect();
+        self.build_state(&digests)
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let values = cast(&values[0], &DataType::Float64)?;
+        let values = as_float64_array(&values)?;
+        let nulls = filtered_null_mask(opt_filter, values);
+        let digests: Vec<_> = Float64Array::new(values.values().clone(), nulls)
+            .iter()
+            .map(|v| match v {
+                Some(v) => {
+                    TDigest::new_with_centroid(self.max_size, Centroid::new(v, 1.0))
+                }
+                None => TDigest::new(self.max_size),
+            })
+            .collect();
+        self.build_state(&digests)
+    }
+
+    fn size(&self) -> usize {
+        self.groups.allocated_size() + self.heap_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::RangeInclusive;
     use std::sync::Arc;
 
-    use arrow::array::Float64Array;
+    use arrow::array::{ArrayRef, BooleanArray, Float64Array};
+    use arrow::compute::concat;
     use arrow::datatypes::DataType;
 
     use datafusion_common::{Result, ScalarValue};
-    use datafusion_expr::Accumulator;
+    use datafusion_expr::{Accumulator, EmitTo, GroupsAccumulator};
+    use datafusion_functions_aggregate_common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
     use datafusion_functions_aggregate_common::tdigest::TDigest;
 
+    use super::ApproxPercentileGroupsAccumulator;
     use crate::approx_percentile_cont::{ApproxPercentileAccumulator, BUFFER_SIZE};
     use crate::utils::{PercentileParam, PercentileParamState};
 
@@ -606,6 +847,46 @@ mod tests {
             assert_median(&mut acc, count)?;
             update_one_by_one(&mut other, 11..=21)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_groups_accumulator() -> Result<()> {
+        let make = || make_accumulator(1000);
+        let mut adapter = GroupsAccumulatorAdapter::new(move || Ok(Box::new(make())));
+        let mut acc = ApproxPercentileGroupsAccumulator::new(make());
+        let values: [ArrayRef; 1] = [Arc::new(Float64Array::from_iter(
+            (0..100).map(|i| (i != 0).then_some(f64::from(i))),
+        ))];
+        let filter = BooleanArray::from_iter((0..100).map(|i| Some(i != 1)));
+        let groups: Vec<usize> = (0..100).map(|i| i % 4).collect();
+
+        let converted = acc.convert_to_state(&values, Some(&filter))?;
+        assert_eq!(converted, adapter.convert_to_state(&values, Some(&filter))?);
+        // Empty states must not reset `max_size`
+        let empty: Vec<_> = converted.iter().map(|a| a.slice(0, 2)).collect();
+        acc.merge_batch(&empty, &[0, 1], 2)?;
+        assert_eq!(acc.groups[0].digest.max_size(), 1000);
+
+        acc.update_batch(&values, &groups, Some(&filter), 4)?;
+        adapter.update_batch(&values, &groups, Some(&filter), 4)?;
+        let state = acc.state(EmitTo::All)?;
+        assert_eq!(state, adapter.state(EmitTo::All)?);
+
+        // Mix multi-value and single-value digests in one batch
+        let mixed = (0..state.len())
+            .map(|c| Ok(concat(&[state[c].as_ref(), converted[c].as_ref()])?))
+            .collect::<Result<Vec<_>>>()?;
+        let merged: Vec<usize> = (0..104).map(|i| i % 2).collect();
+        acc.merge_batch(&mixed, &merged, 2)?;
+        adapter.merge_batch(&mixed, &merged, 2)?;
+        assert_eq!(acc.groups[0].digest.count(), 98.0);
+
+        let expected = adapter.evaluate(EmitTo::All)?;
+        assert_eq!(&acc.evaluate(EmitTo::First(1))?, &expected.slice(0, 1));
+        assert_eq!(acc.heap_bytes, acc.groups[0].heap_size());
+        assert_eq!(&acc.evaluate(EmitTo::All)?, &expected.slice(1, 1));
+        assert_eq!(acc.size(), 0);
         Ok(())
     }
 }

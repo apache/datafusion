@@ -38,8 +38,6 @@ enum Reason {
 /// Built-in functions that this test cannot exercise.
 const NOT_EXERCISED: &[(&str, Reason)] = &[
     ("any_value", Reason::NoGroupsAccumulator),
-    ("approx_median", Reason::NoGroupsAccumulator),
-    ("approx_percentile_cont", Reason::NoGroupsAccumulator),
     (
         "approx_percentile_cont_with_weight",
         Reason::NoGroupsAccumulator,
@@ -282,9 +280,15 @@ fn candidate_cases(udaf: &AggregateUDF) -> Vec<Case> {
                 let mut args = vec![ArgKind::Column(first.clone())];
                 args.extend(rest);
 
-                let Some(args) = coerce(udaf, &args) else {
+                let Some(mut args) = coerce(udaf, &args) else {
                     continue;
                 };
+                // With 2 centroids, t-digest results depend on the merge order
+                if udaf.name() == "approx_percentile_cont"
+                    && let Some(ArgKind::Literal(centroids)) = args.get_mut(2)
+                {
+                    *centroids = ScalarValue::Int64(Some(200));
+                }
                 if !seen.insert(format!("{args:?}")) {
                     continue;
                 }
