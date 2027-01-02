@@ -2930,6 +2930,32 @@ fn roundtrip_literal_with_metadata() {
 }
 
 #[test]
+fn roundtrip_values_with_untyped_null_metadata() -> Result<()> {
+    use datafusion_common::metadata::FieldMetadata;
+
+    let metadata = FieldMetadata::from(HashMap::from([
+        ("ARROW:extension:name".to_string(), "arrow.uuid".to_string()),
+        ("ARROW:extension:metadata".to_string(), "{}".to_string()),
+    ]));
+    let plan = LogicalPlanBuilder::values(vec![
+        vec![Expr::Literal(
+            ScalarValue::FixedSizeBinary(16, Some(vec![1; 16])),
+            Some(metadata),
+        )],
+        vec![Expr::Literal(ScalarValue::Null, None)],
+    ])?
+    .build()?;
+
+    let ctx = SessionContext::new();
+    let codec = DefaultLogicalExtensionCodec {};
+    let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &codec)?;
+    let round_trip =
+        logical_plan_from_bytes_with_extension_codec(&bytes, &ctx.task_ctx(), &codec)?;
+    assert_eq!(format!("{plan:?}"), format!("{round_trip:?}"));
+    Ok(())
+}
+
+#[test]
 fn roundtrip_cast() {
     let test_expr = Expr::Cast(Cast::new(Box::new(lit(1.0_f32)), DataType::Boolean));
 
