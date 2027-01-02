@@ -47,7 +47,8 @@ use datafusion_common::{
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use datafusion_physical_expr::{
-    EquivalenceProperties, PhysicalExpr, PhysicalSortExpr, calculate_union, conjunction,
+    EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr, calculate_union,
+    conjunction,
 };
 
 use futures::Stream;
@@ -501,19 +502,33 @@ impl ExecutionPlan for UnionExec {
         // such as a parquet scan that buffers a row group to read it back to
         // front, only pays off when it replaces the sort (see
         // `FileScanConfig::try_pushdown_sort`).
+        let Some(ordering) = LexOrdering::new(order.iter().cloned()) else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        // Losing the common prefix in one branch prevents TopK from stopping
+        // early in every branch. Keep the other branches' safe rewrites.
+        let (prefix, _) = self
+            .cache
+            .equivalence_properties()
+            .extract_common_sort_prefix(ordering)?;
         let mut any_inexact = false;
-        let inputs = self
-            .inputs
-            .iter()
-            .zip(results)
-            .map(|(input, result)| match result {
-                SortOrderPushdownResult::Inexact { inner } => {
-                    any_inexact = true;
-                    inner
-                }
-                _ => Arc::clone(input),
-            })
-            .collect();
+        let mut inputs = self.inputs.clone();
+        for (input, result) in inputs.iter_mut().zip(results) {
+            if let SortOrderPushdownResult::Inexact { inner } = result
+                && input.output_partitioning().partition_count()
+                    == inner.output_partitioning().partition_count()
+                // An input already in this order returns its best rows first.
+                && !input
+                    .equivalence_properties()
+                    .ordering_satisfy(order.iter().cloned())?
+                && inner
+                    .equivalence_properties()
+                    .ordering_satisfy(prefix.iter().cloned())?
+            {
+                any_inexact = true;
+                *input = inner;
+            }
+        }
         if !any_inexact {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
