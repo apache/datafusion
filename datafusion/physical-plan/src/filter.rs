@@ -25,8 +25,7 @@ use crate::filter_pushdown::{
 use crate::limit::LocalLimitExec;
 use crate::metrics::{MetricBuilder, MetricType};
 use crate::projection::{
-    EmbeddedProjection, ProjectionExec, ProjectionExpr, make_with_child,
-    try_embed_projection, update_expr,
+    EmbeddedProjection, ProjectionExec, ProjectionExpr, try_embed_projection, update_expr,
 };
 use crate::sort_pushdown::SortOrderPushdownResult;
 use crate::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
@@ -821,14 +820,40 @@ impl ExecutionPlan for FilterExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        // If the projection does not narrow the schema, we should not try to push it down:
-        if projection.expr().len() < projection.input().schema().fields().len() {
+        // An expression could fail on rows the filter removes. The `ProjectionPushdown`
+        // rule splits a computed projection instead.
+        let Some(input_indices) = projection
+            .expr()
+            .iter()
+            .map(|proj_expr| {
+                // `projection` reads the output of this filter, not its input.
+                let index = proj_expr.expr.downcast_ref::<Column>()?.index();
+                Some(self.projection.as_ref().map_or(index, |p| p[index]))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        // Only push down a projection that narrows the schema.
+        if input_indices.len() < projection.input().schema().fields().len() {
+            let input_schema = self.input.schema();
+            let exprs = input_indices
+                .into_iter()
+                .zip(projection.expr())
+                .map(|(index, proj_expr)| {
+                    let column = Column::new(input_schema.field(index).name(), index);
+                    ProjectionExpr::new(Arc::new(column), &proj_expr.alias)
+                })
+                .collect::<Vec<_>>();
             // Each column in the predicate expression must exist after the projection.
-            if let Some(new_predicate) =
-                update_expr(self.predicate(), projection.expr(), false)?
-            {
+            if let Some(new_predicate) = update_expr(self.predicate(), &exprs, false)? {
+                let new_input = ProjectionExec::try_new_with_schema_metadata(
+                    exprs,
+                    Arc::clone(self.input()),
+                    projection.schema().as_ref(),
+                )?;
                 return FilterExecBuilder::from(self)
-                    .with_input(make_with_child(projection, self.input())?)
+                    .with_input(Arc::new(new_input))
                     .with_predicate(new_predicate)
                     // The original FilterExec projection referenced columns from its old
                     // input. After the swap the new input is the ProjectionExec which

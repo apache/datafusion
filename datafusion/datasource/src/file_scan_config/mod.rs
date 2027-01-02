@@ -650,10 +650,9 @@ fn partition_column_exprs(
 fn project_output_partitioning(
     partitioning: &Partitioning,
     mapping: &ProjectionMapping,
-    input_schema: &SchemaRef,
+    input_eq_properties: &EquivalenceProperties,
     partition_count: usize,
 ) -> Partitioning {
-    let input_eq_properties = EquivalenceProperties::new(Arc::clone(input_schema));
     match partitioning {
         Partitioning::Hash(exprs, _) => {
             let projected_exprs = input_eq_properties
@@ -666,7 +665,7 @@ fn project_output_partitioning(
         Partitioning::Range(_)
         | Partitioning::RoundRobinBatch(_)
         | Partitioning::UnknownPartitioning(_) => {
-            partitioning.project(mapping, &input_eq_properties)
+            partitioning.project(mapping, input_eq_properties)
         }
     }
 }
@@ -906,11 +905,14 @@ impl DataSource for FileScanConfig {
 
         if let Some(projection) = self.file_source.projection() {
             let schema = self.file_source.table_schema().table_schema();
+            // With `p = a`, partitioning by `p` survives a projection that only keeps `a`.
+            let mut eq_properties = EquivalenceProperties::new(Arc::clone(schema));
+            self.add_exact_filter_equivalences(&mut eq_properties);
             return match projection.projection_mapping(schema) {
                 Ok(mapping) => project_output_partitioning(
                     &output_partitioning,
                     &mapping,
-                    schema,
+                    &eq_properties,
                     self.file_groups.len(),
                 ),
                 Err(e) => {
@@ -964,20 +966,7 @@ impl DataSource for FileScanConfig {
                 .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
         }
 
-        // Only a filter that the source applies exactly gives valid equivalences.
-        // A filter that is used only for pruning lets non-matching rows through.
-        if let Some(filter) = self.file_source.exact_filter() {
-            // We need to remap column indexes to match the projected schema since that's what the equivalence properties deal with.
-            // Note that this will *ignore* any non-projected columns: these don't factor into ordering / equivalence.
-            match Self::add_filter_equivalence_info(&filter, &mut eq_properties, schema) {
-                Ok(()) => {}
-                Err(e) => {
-                    warn!("Failed to add filter equivalence info: {e}");
-                    #[cfg(debug_assertions)]
-                    panic!("Failed to add filter equivalence info: {e}");
-                }
-            }
-        }
+        self.add_exact_filter_equivalences(&mut eq_properties);
 
         if let Some(projection) = self.file_source.projection() {
             match (
@@ -1366,6 +1355,26 @@ impl FileScanConfig {
         match self.file_source.projection() {
             Some(proj) => Ok(Arc::new(proj.project_schema(schema)?)),
             None => Ok(Arc::clone(schema)),
+        }
+    }
+
+    /// Adds the equalities that hold for every row of this scan because the source
+    /// applies its filter exactly.
+    fn add_exact_filter_equivalences(&self, eq_properties: &mut EquivalenceProperties) {
+        let schema = self.file_source.table_schema().table_schema();
+        // Only a filter that the source applies exactly gives valid equivalences.
+        // A filter that is used only for pruning lets non-matching rows through.
+        if let Some(filter) = self.file_source.exact_filter() {
+            // We need to remap column indexes to match the projected schema since that's what the equivalence properties deal with.
+            // Note that this will *ignore* any non-projected columns: these don't factor into ordering / equivalence.
+            match Self::add_filter_equivalence_info(&filter, eq_properties, schema) {
+                Ok(()) => {}
+                Err(e) => {
+                    warn!("Failed to add filter equivalence info: {e}");
+                    #[cfg(debug_assertions)]
+                    panic!("Failed to add filter equivalence info: {e}");
+                }
+            }
         }
     }
 
