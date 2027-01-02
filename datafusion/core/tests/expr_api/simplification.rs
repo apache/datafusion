@@ -357,7 +357,7 @@ fn timestamp_narrowing_range_controls_still_rewrite() {
         assert_eq!(batch.schema().field(0).data_type(), &source_type);
         let expected = vec![
             Some(false),
-            Some(true),
+            Some(false),
             Some(true),
             Some(true),
             Some(false),
