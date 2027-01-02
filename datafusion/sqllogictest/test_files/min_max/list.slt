@@ -117,3 +117,24 @@ create table max_window_different_column as (
 ;
 
 include ./queries.slt.part
+
+# --------------------------------------
+# Values that cannot be compared give an error, within a batch and across batches
+# --------------------------------------
+statement ok
+CREATE TABLE min_max_nested_list AS SELECT * FROM (VALUES ([[2]]), ([[1]])) AS t(c);
+
+query error Uncomparable values
+SELECT MIN(c) FROM min_max_nested_list;
+
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+query error Uncomparable values
+SELECT MIN(c) FROM min_max_nested_list;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE min_max_nested_list;

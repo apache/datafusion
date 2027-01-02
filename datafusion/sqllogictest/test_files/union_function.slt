@@ -99,3 +99,22 @@ order by union_column;
 {string=bar} 2 NULL
 {int=1} 2 2
 {int=3} 2 6
+
+##########
+## UNION MIN/MAX Tests
+##########
+
+# MIN/MAX follow the order of ORDER BY: type id first, then value
+query ??
+select min(union_column), max(union_column) from union_table;
+----
+{string=bar} {int=3}
+
+query T??
+select union_tag(union_column), min(union_column), max(union_column)
+from union_table
+group by union_tag(union_column)
+order by union_tag(union_column);
+----
+int {int=1} {int=3}
+string {string=bar} {string=bar}
