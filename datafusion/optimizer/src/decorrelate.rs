@@ -2,7 +2,53 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! [`PullUpCorrelatedExpr`] converts correlated subqueries to `Joins`
+//! # Subquery decorrelation in DataFusion
+//!
+//! Design outline for [#5492](https://github.com/apache/datafusion/issues/5492).
+//!
+//! ## Background
+//!
+//! Subqueries in SQL (TODO link to reference)
+//!
+//!
+//! What makes a subquery correlated, and why decorrelate it?
+//!
+//! ## Representation in logical plans
+//!
+//! * Locations where subquery expressions can appear in a logical plan
+//!
+//! * How do subquery expressions and `LATERAL` joins represent outer references?
+//! * What makes a join dependent?
+//! * When do we need mark or single join semantics?
+//!
+//! ## Current implementation
+//!
+//! How do the predicate, scalar, and lateral join rules use
+//! [`PullUpCorrelatedExpr`]? Which cases do they miss?
+//!
+//! ## Proposed design
+//!
+//! 1. Rewrite subquery expressions as joins. How should the resulting plan
+//!    represent dependencies and preserve scalar cardinality and SQL NULL semantics?
+//! 2. Decorrelate dependent joins. How can we eliminate outer references
+//!    while preserving the result for each outer row?
+//!
+//! ## Decorrelation rules
+//!
+//! How can we push a dependency through a filter, projection, or aggregate?
+//!
+//! ## Incremental implementation
+//!
+//! Which cases should we support first? When can we fall back to existing rules?
+//!
+//! ## Open questions
+//!
+//! Can we reuse the logical plan representation for `LATERAL` joins throughout
+//! both passes? Where should the passes run?
+//!
+//! ## References
+//!
+//! * T. Neumann and A. Kemper, *Unnesting Arbitrary Queries* (BTW 2015).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
