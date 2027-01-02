@@ -191,12 +191,13 @@ pub fn compare_rows(
                 if is_nested_scalar(lhs) {
                     // `try_cmp` has no sort options, so it cannot order the nulls inside
                     // a nested value as an Arrow sort does
-                    let comparator = make_comparator(
-                        &lhs.to_array()?,
-                        &rhs.to_array()?,
-                        *sort_options,
-                    )?;
-                    comparator(0, 0)
+                    let (left, right) = (lhs.to_array()?, rhs.to_array()?);
+                    // `make_comparator` panics for dictionaries with different key types
+                    // until https://github.com/apache/arrow-rs/pull/12898 is released
+                    if left.data_type() != right.data_type() {
+                        return _internal_err!("Uncomparable values: {lhs:?}, {rhs:?}");
+                    }
+                    make_comparator(&left, &right, *sort_options)?(0, 0)
                 } else if sort_options.descending {
                     rhs.try_cmp(lhs)?
                 } else {
@@ -1776,7 +1777,10 @@ mod tests {
     use crate::ScalarValue::Null;
     use arrow::{
         array::{Float64Array, Int32Array, NullArray, StringArray, UnionArray},
-        datatypes::{Fields, Int8Type, Int32Type, UInt8Type, UnionFields},
+        datatypes::{
+            ArrowDictionaryKeyType, Fields, Int8Type, Int16Type, Int32Type, UInt8Type,
+            UnionFields,
+        },
     };
     use itertools::Itertools;
     #[cfg(feature = "sql")]
@@ -1794,6 +1798,22 @@ mod tests {
         assert_eq!(casted.data_type(), target);
         assert_eq!(casted.to_array_of_size(2)?.data_type(), &target);
         Ok(())
+    }
+
+    #[test]
+    fn test_compare_rows_rejects_different_nested_types() {
+        fn list<K: ArrowDictionaryKeyType>() -> ScalarValue {
+            let values: DictionaryArray<K> = vec!["a"].into_iter().collect();
+            SingleRowListArrayBuilder::new(Arc::new(values)).build_list_scalar()
+        }
+
+        let error = compare_rows(
+            &[list::<Int8Type>()],
+            &[list::<Int16Type>()],
+            &[SortOptions::default()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Uncomparable values"), "{error}");
     }
 
     #[test]
