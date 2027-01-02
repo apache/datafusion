@@ -799,8 +799,8 @@ impl ProjectionExprs {
             };
             column_statistics.push(col_stats);
         }
-        stats.calculate_total_byte_size(output_schema);
         stats.column_statistics = column_statistics;
+        stats.calculate_total_byte_size(output_schema);
         Ok(stats)
     }
 
@@ -3695,6 +3695,81 @@ pub(crate) mod tests {
 
         // Total byte size should be 0 for empty projection
         assert_eq!(output_stats.total_byte_size, Precision::Exact(0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_statistics_shrinks_total_byte_size_with_variable_width_column()
+    -> Result<()> {
+        let input_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]);
+        let input_stats = Statistics {
+            num_rows: Precision::Exact(10),
+            total_byte_size: Precision::Inexact(10_280),
+            column_statistics: vec![
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Exact(80)),
+                ColumnStatistics::new_unknown().with_byte_size(Precision::Inexact(200)),
+                ColumnStatistics::new_unknown()
+                    .with_byte_size(Precision::Inexact(10_000)),
+            ],
+        };
+
+        // Project [id, name], dropping the wide `payload` column.
+        let projection = ProjectionExprs::new(vec![
+            ProjectionExpr {
+                expr: Arc::new(Column::new("id", 0)),
+                alias: "id".to_string(),
+            },
+            ProjectionExpr {
+                expr: Arc::new(Column::new("name", 1)),
+                alias: "name".to_string(),
+            },
+        ]);
+        let output_schema = projection.project_schema(&input_schema)?;
+        let output_stats = projection.project_statistics_with_input_schema(
+            input_stats.clone(),
+            &input_schema,
+            &output_schema,
+        )?;
+        assert_eq!(output_stats.total_byte_size, Precision::Inexact(280));
+
+        // Also works when input `total_byte_size` was Absent (e.g. Parquet scan).
+        let absent_total_stats =
+            input_stats.clone().with_total_byte_size(Precision::Absent);
+        let output_stats = projection.project_statistics_with_input_schema(
+            absent_total_stats,
+            &input_schema,
+            &output_schema,
+        )?;
+        assert_eq!(output_stats.total_byte_size, Precision::Inexact(280));
+
+        // Mixed projection: CAST(id AS Int32) has Absent column byte_size and
+        // falls back to primitive_width() * num_rows (40), summed with name (200).
+        let cast_projection = ProjectionExprs::new(vec![
+            ProjectionExpr {
+                expr: Arc::new(CastExpr::new(
+                    Arc::new(Column::new("id", 0)),
+                    DataType::Int32,
+                    None,
+                )),
+                alias: "id32".to_string(),
+            },
+            ProjectionExpr {
+                expr: Arc::new(Column::new("name", 1)),
+                alias: "name".to_string(),
+            },
+        ]);
+        let cast_output_schema = cast_projection.project_schema(&input_schema)?;
+        let cast_output_stats = cast_projection.project_statistics_with_input_schema(
+            input_stats,
+            &input_schema,
+            &cast_output_schema,
+        )?;
+        assert_eq!(cast_output_stats.total_byte_size, Precision::Inexact(240));
 
         Ok(())
     }

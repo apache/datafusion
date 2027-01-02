@@ -11341,12 +11341,13 @@ STORED AS PARQUET;
 ----
 3
 
+# l must be larger than r in bytes, so that JoinSelection builds from r.
 query I
-COPY (SELECT * FROM (VALUES (4), (3), (2), (1), (0)) AS t(k))
+COPY (SELECT value::int AS k FROM generate_series(0, 1000) ORDER BY value DESC)
 TO 'test_files/scratch/aggregate/nth_l.parquet'
 STORED AS PARQUET;
 ----
-5
+1001
 
 statement ok
 CREATE EXTERNAL TABLE r (ts INT, x VARCHAR)

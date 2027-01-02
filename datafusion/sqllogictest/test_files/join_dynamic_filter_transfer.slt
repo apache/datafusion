@@ -21,7 +21,12 @@ CREATE TABLE mid_src(m_key INT, m_c INT) AS VALUES
 (2, 20),
 (3, 30),
 (4, 40),
-(5, 50);
+(5, 50),
+(6, 60),
+(7, 70),
+(8, 80),
+(9, 90),
+(10, 100);
 
 statement ok
 CREATE TABLE fact_src(f_key INT, f_e INT) AS VALUES
@@ -32,7 +37,11 @@ CREATE TABLE fact_src(f_key INT, f_e INT) AS VALUES
 (5, 500),
 (6, 600),
 (7, 700),
-(8, 800);
+(8, 800),
+(9, 900),
+(10, 1000),
+(11, 1100),
+(12, 1200);
 
 query I
 COPY dim_src TO 'test_files/scratch/join_dynamic_filter_transfer/dim.parquet' STORED AS PARQUET;
@@ -42,12 +51,12 @@ COPY dim_src TO 'test_files/scratch/join_dynamic_filter_transfer/dim.parquet' ST
 query I
 COPY mid_src TO 'test_files/scratch/join_dynamic_filter_transfer/mid.parquet' STORED AS PARQUET;
 ----
-5
+10
 
 query I
 COPY fact_src TO 'test_files/scratch/join_dynamic_filter_transfer/fact.parquet' STORED AS PARQUET;
 ----
-8
+12
 
 statement ok
 CREATE EXTERNAL TABLE dim(d_key INT, d_val VARCHAR)
