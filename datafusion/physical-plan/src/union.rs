@@ -19,6 +19,8 @@ use super::{
     SortOrderPushdownResult, Statistics,
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
+use crate::aggregates::AggregateExec;
+use crate::empty::EmptyExec;
 use crate::execution_plan::LimitBehavior;
 use crate::execution_plan::{
     CardinalityEffect, InvariantLevel, boundedness_from_children,
@@ -54,6 +56,35 @@ use futures::Stream;
 use itertools::Itertools;
 use log::{debug, trace, warn};
 use tokio::macros::support::thread_rng_n;
+
+/// Returns true if `plan` is an [`EmptyExec`], possibly under operators that
+/// produce no rows when their input has none.
+///
+/// An operator with one input that reports [`CardinalityEffect::Equal`] or
+/// [`CardinalityEffect::LowerEqual`] is taken to be such an operator: it has
+/// at most as many rows as its input. Operators that report nothing are kept.
+fn produces_no_rows(plan: &dyn ExecutionPlan) -> bool {
+    if plan.is::<EmptyExec>() {
+        return true;
+    }
+    let [input] = plan.children()[..] else {
+        return false;
+    };
+    let keeps_empty = if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        // An aggregate reports `LowerEqual`, but a grouping set with no
+        // expression is one group even when the input is empty: `count(*)`
+        // without `GROUP BY` returns one row.
+        let group_by = aggregate.group_expr();
+        !group_by.is_empty()
+            && group_by.groups().iter().all(|group| group.contains(&false))
+    } else {
+        matches!(
+            plan.cardinality_effect(),
+            CardinalityEffect::Equal | CardinalityEffect::LowerEqual
+        )
+    };
+    keeps_empty && produces_no_rows(input.as_ref())
+}
 
 /// Coerces `input`'s output schema to exactly `schema` via a `ProjectionExec`
 /// that re-stamps each column with the union's merged field (same
@@ -201,6 +232,58 @@ impl UnionExec {
                 }))
             }
         }
+    }
+
+    /// Like [`Self::try_new`], but leaves out the inputs that provably produce
+    /// no rows.
+    ///
+    /// The logical optimizer removes empty relations with
+    /// `PropagateEmptyRelation`, but some inputs are only known to be empty
+    /// once their physical plan exists. For example, a listing table lists its
+    /// files when its scan is created, and returns an [`EmptyExec`] when the
+    /// partition filters match no file:
+    ///
+    /// ```sql
+    /// SELECT * FROM events_2024 WHERE day = '2025-01-01'
+    /// UNION ALL
+    /// SELECT * FROM events_2025 WHERE day = '2025-01-01'
+    /// ```
+    ///
+    /// ```text
+    /// UnionExec
+    ///   EmptyExec
+    ///   DataSourceExec: events_2025/day=2025-01-01/...
+    /// ```
+    ///
+    /// The union only concatenates partitions, so the empty input adds nothing
+    /// to the result, but it does hide the properties of the other input: a
+    /// union reports unknown partitioning, and only the ordering that all of
+    /// its inputs share. With the empty input left out, the plan above is the
+    /// scan alone.
+    ///
+    /// The result has the schema that the union of all `inputs` would have,
+    /// including the nullability and metadata that come from the inputs left
+    /// out. If no input remains, the result is an [`EmptyExec`].
+    ///
+    /// An input is taken to produce no rows if it is an [`EmptyExec`],
+    /// possibly under operators with one input that report
+    /// [`CardinalityEffect::Equal`] or [`CardinalityEffect::LowerEqual`].
+    pub fn try_new_without_empty_inputs(
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !inputs.iter().any(|input| produces_no_rows(input.as_ref())) {
+            return Self::try_new(inputs);
+        }
+        let schema = union_schema(&inputs)?;
+        let kept = inputs
+            .into_iter()
+            .filter(|input| !produces_no_rows(input.as_ref()))
+            .map(|input| coerce_schema(input, &schema))
+            .collect::<Result<Vec<_>>>()?;
+        if kept.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(schema)));
+        }
+        Self::try_new(kept)
     }
 
     /// Get inputs of the execution plan
