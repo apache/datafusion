@@ -96,6 +96,7 @@ map.slt
 math.slt
 metadata.slt
 min_max/fixed_size_list.slt
+min_max/nested_list.slt
 negative_zero.slt
 nested_loop_join_existence.slt
 nested_loop_join_spill.slt
