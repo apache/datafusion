@@ -5,7 +5,7 @@
 use std::any::Any;
 use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::utils::scatter;
@@ -848,7 +848,13 @@ impl Eq for dyn PhysicalExpr {}
 
 impl Hash for dyn PhysicalExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.dyn_hash(state);
+        // Hash each node on its own: passing `state` down would wrap it in one
+        // more `&mut dyn Hasher` per level, so every write would go through as
+        // many virtual calls as the node is deep, and hashing an expression
+        // would take time quadratic in its depth.
+        let mut node = DefaultHasher::new();
+        self.dyn_hash(&mut node);
+        state.write_u64(node.finish());
     }
 }
 
