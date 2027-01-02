@@ -2632,7 +2632,8 @@ fn test_sort_pushdown_hash_join_unsupported_cases() {
         );
     }
 
-    // 3. Build-side (left) sort column is not pushed down on Inner/Right
+    // 3. Non-key build-side columns, left keys on Right outer joins, and
+    // unmapped expressions remain unsupported.
     let inner = hash_join_with_mode(
         Arc::clone(&left),
         Arc::clone(&right) as Arc<dyn ExecutionPlan>,
@@ -2640,13 +2641,13 @@ fn test_sort_pushdown_hash_join_unsupported_cases() {
         JoinType::Inner,
         PartitionMode::CollectLeft,
     );
-    let left_a = PhysicalSortExpr {
-        expr: Arc::new(expressions::Column::new("a", 0)),
-        options: sort_expr("a", &schema).options,
+    let left_b = PhysicalSortExpr {
+        expr: Arc::new(expressions::Column::new("b", 1)),
+        options: sort_expr("b", &schema).options,
     }
     .reverse();
     let inner_plan = sort_exec_with_fetch(
-        LexOrdering::new(vec![left_a]).unwrap(),
+        LexOrdering::new(vec![left_b]).unwrap(),
         Some(5),
         Arc::clone(&inner) as _,
     );
@@ -2658,6 +2659,73 @@ fn test_sort_pushdown_hash_join_unsupported_cases() {
             .indent(true)
             .to_string(),
         datafusion_physical_plan::displayable(optimized_inner.as_ref())
+            .indent(true)
+            .to_string(),
+    );
+
+    let left_a = PhysicalSortExpr {
+        expr: Arc::new(expressions::Column::new("a", 0)),
+        options: sort_expr("a", &schema).options,
+    }
+    .reverse();
+    let right_outer_for_left_key = hash_join_with_mode(
+        Arc::clone(&left),
+        Arc::clone(&right) as Arc<dyn ExecutionPlan>,
+        on.clone(),
+        JoinType::Right,
+        PartitionMode::CollectLeft,
+    );
+    let right_outer_left_key_plan = sort_exec_with_fetch(
+        LexOrdering::new(vec![left_a.clone()]).unwrap(),
+        Some(5),
+        Arc::clone(&right_outer_for_left_key) as _,
+    );
+    let optimized_right_outer_left_key = PushdownSort::new()
+        .optimize(
+            Arc::clone(&right_outer_left_key_plan),
+            &ConfigOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        datafusion_physical_plan::displayable(right_outer_left_key_plan.as_ref())
+            .indent(true)
+            .to_string(),
+        datafusion_physical_plan::displayable(optimized_right_outer_left_key.as_ref())
+            .indent(true)
+            .to_string(),
+    );
+
+    let cast_on = vec![(
+        expressions::cast(
+            expressions::col("d", &schema).unwrap(),
+            &schema,
+            DataType::Int64,
+        )
+        .unwrap(),
+        expressions::col("a", &schema).unwrap(),
+    )];
+    let cast_join = hash_join_with_mode(
+        Arc::clone(&left),
+        Arc::clone(&right) as Arc<dyn ExecutionPlan>,
+        cast_on,
+        JoinType::Inner,
+        PartitionMode::CollectLeft,
+    );
+    let left_d = PhysicalSortExpr {
+        expr: Arc::new(expressions::Column::new("d", 3)),
+        options: sort_expr("d", &schema).options,
+    }
+    .reverse();
+    let cast_mismatch_plan =
+        sort_exec_with_fetch(LexOrdering::new(vec![left_d]).unwrap(), Some(5), cast_join);
+    let optimized_cast_mismatch = PushdownSort::new()
+        .optimize(Arc::clone(&cast_mismatch_plan), &ConfigOptions::new())
+        .unwrap();
+    assert_eq!(
+        datafusion_physical_plan::displayable(cast_mismatch_plan.as_ref())
+            .indent(true)
+            .to_string(),
+        datafusion_physical_plan::displayable(optimized_cast_mismatch.as_ref())
             .indent(true)
             .to_string(),
     );
@@ -2840,91 +2908,236 @@ fn test_sort_pushdown_through_hash_join_and_union_exact() {
     );
 }
 
+#[test]
+fn test_sort_pushdown_through_hash_join_exact_inner_left_key_projected() {
+    let schema = schema();
+    let left = memory_exec(&schema);
+    let right = Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true));
+    let join = hash_join_with_mode(
+        left,
+        right,
+        eq_on_a(&schema, &schema),
+        JoinType::Inner,
+        PartitionMode::CollectLeft,
+    );
+    // Project [left.a (0), right.b (6)] so right.a is dropped from the join output.
+    let projected = Arc::new(join.with_projection(Some(vec![0, 6])).unwrap());
+    let left_a_out = sort_expr("a", &projected.schema()).reverse();
+    let ordering = LexOrdering::new(vec![left_a_out]).unwrap();
+    let plan = sort_exec_with_fetch(ordering, Some(5), projected);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: TopK(fetch=5), expr=[a@0 DESC NULLS LAST], preserve_partitioning=[false]
+        -   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)], projection=[a@0, b@6]
+        -     DataSourceExec: partitions=1, partition_sizes=[0]
+        -     TestScan
+      output:
+        Ok:
+          - HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)], projection=[a@0, b@6], fetch=5
+          -   DataSourceExec: partitions=1, partition_sizes=[0]
+          -   TestScan: requested_ordering=[a@0 DESC NULLS LAST]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_hash_join_inexact_inner_mixed_left_key_and_probe() {
+    let schema = schema();
+    let left = memory_exec(&schema);
+    let right = Arc::new(TestScan::new(schema.clone(), vec![]));
+    let join = hash_join_with_mode(
+        left,
+        right,
+        eq_on_a(&schema, &schema),
+        JoinType::Inner,
+        PartitionMode::CollectLeft,
+    );
+    // Sort by left.a (output 0) DESC, right.b (output 6) ASC.
+    let left_a = PhysicalSortExpr {
+        expr: Arc::new(expressions::Column::new("a", 0)),
+        options: sort_expr("a", &schema).options,
+    }
+    .reverse();
+    let right_b = PhysicalSortExpr {
+        expr: Arc::new(expressions::Column::new("b", 6)),
+        options: sort_expr("b", &schema).options,
+    };
+    let ordering = LexOrdering::new(vec![left_a, right_b]).unwrap();
+    let plan = sort_exec_with_fetch(ordering, Some(5), join);
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, PushdownSort::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - SortExec: TopK(fetch=5), expr=[a@0 DESC NULLS LAST, b@6 ASC], preserve_partitioning=[false]
+        -   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)]
+        -     DataSourceExec: partitions=1, partition_sizes=[0]
+        -     TestScan
+      output:
+        Ok:
+          - SortExec: TopK(fetch=5), expr=[a@0 DESC NULLS LAST, b@6 ASC], preserve_partitioning=[false]
+          -   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(a@0, a@0)]
+          -     DataSourceExec: partitions=1, partition_sizes=[0]
+          -     TestScan: requested_ordering=[a@0 DESC NULLS LAST, b@1 ASC]
+    "
+    );
+}
+
+#[test]
+fn test_sort_pushdown_through_hash_join_inner_computed_key_and_left_equivalence() {
+    let schema = schema();
+    let left = memory_exec(&schema);
+    let right = Arc::new(TestScan::new(schema.clone(), vec![]).with_exact_pushdown(true));
+
+    // Case 1: computed left join key `(a + 1) = right.a`, sorting by `(left.a + 1)`.
+    let left_plus_one = expressions::binary(
+        expressions::col("a", &schema).unwrap(),
+        datafusion_expr::Operator::Plus,
+        expressions::lit(1i32),
+        &schema,
+    )
+    .unwrap();
+    let join_computed = hash_join_with_mode(
+        Arc::clone(&left),
+        Arc::clone(&right) as Arc<dyn ExecutionPlan>,
+        vec![(
+            Arc::clone(&left_plus_one),
+            expressions::col("a", &schema).unwrap(),
+        )],
+        JoinType::Inner,
+        PartitionMode::CollectLeft,
+    );
+    let computed_sort =
+        PhysicalSortExpr::new(left_plus_one, sort_expr("a", &schema).options).reverse();
+    let computed_plan = sort_exec_with_fetch(
+        LexOrdering::new(vec![computed_sort]).unwrap(),
+        Some(4),
+        join_computed,
+    );
+    let optimized_computed = PushdownSort::new()
+        .optimize(computed_plan, &ConfigOptions::new())
+        .unwrap();
+    assert_eq!(optimized_computed.name(), "HashJoinExec");
+    assert_eq!(optimized_computed.fetch(), Some(4));
+
+    // Case 2: left ProjectionExec exposes alias `a_alias == a`, sorting by `a_alias`.
+    let left_projected = projection_exec_with_alias(left, vec![(0, "a"), (0, "a_alias")]);
+    let left_proj_schema = left_projected.schema();
+    let join_alias = hash_join_with_mode(
+        left_projected,
+        right,
+        eq_on_a(&left_proj_schema, &schema),
+        JoinType::Inner,
+        PartitionMode::CollectLeft,
+    );
+    let projected = Arc::new(join_alias.with_projection(Some(vec![1])).unwrap());
+    let alias_sort = PhysicalSortExpr {
+        expr: Arc::new(expressions::Column::new("a_alias", 0)),
+        options: sort_expr("a", &schema).options,
+    }
+    .reverse();
+    let alias_plan = sort_exec_with_fetch(
+        LexOrdering::new(vec![alias_sort]).unwrap(),
+        Some(4),
+        projected,
+    );
+    let optimized_alias = PushdownSort::new()
+        .optimize(alias_plan, &ConfigOptions::new())
+        .unwrap();
+    assert_eq!(optimized_alias.name(), "HashJoinExec");
+    assert_eq!(optimized_alias.fetch(), Some(4));
+}
+
+#[derive(Debug, Clone)]
+struct OrderedExactMemorySource {
+    inner: datafusion::datasource::memory::MemorySourceConfig,
+}
+
+impl datafusion::datasource::source::DataSource for OrderedExactMemorySource {
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
+
+    fn open(
+        &self,
+        partition: usize,
+        context: Arc<datafusion_execution::TaskContext>,
+    ) -> Result<datafusion_execution::SendableRecordBatchStream> {
+        self.inner.open(partition, context)
+    }
+
+    fn fmt_as(
+        &self,
+        t: datafusion_physical_plan::DisplayFormatType,
+        f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+        self.inner.fmt_as(t, f)
+    }
+
+    fn output_partitioning(&self) -> datafusion_physical_plan::Partitioning {
+        self.inner.output_partitioning()
+    }
+
+    fn eq_properties(&self) -> datafusion_physical_expr::EquivalenceProperties {
+        self.inner.eq_properties()
+    }
+
+    fn partition_statistics(
+        &self,
+        partition: Option<usize>,
+    ) -> Result<Arc<datafusion_common::Statistics>> {
+        self.inner.partition_statistics(partition)
+    }
+
+    fn with_fetch(
+        &self,
+        limit: Option<usize>,
+    ) -> Option<Arc<dyn datafusion::datasource::source::DataSource>> {
+        let mut next = self.clone();
+        next.inner = next.inner.with_limit(limit);
+        Some(Arc::new(next))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.inner.fetch()
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        _projection: &datafusion_physical_expr::projection::ProjectionExprs,
+    ) -> Result<Option<Arc<dyn datafusion::datasource::source::DataSource>>> {
+        Ok(None)
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<
+        SortOrderPushdownResult<Arc<dyn datafusion::datasource::source::DataSource>>,
+    > {
+        let ordering = LexOrdering::new(order.to_vec()).unwrap();
+        let inner = self
+            .inner
+            .clone()
+            .try_with_sort_information(vec![ordering])?;
+        Ok(SortOrderPushdownResult::Exact {
+            inner: Arc::new(Self { inner }),
+        })
+    }
+}
+
 #[tokio::test]
 async fn test_sort_pushdown_hash_join_exact_fetch_returns_top_rows() -> Result<()> {
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::source::{DataSource, DataSourceExec};
-    use datafusion_common::Statistics;
-    use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-    use datafusion_physical_expr::EquivalenceProperties;
-    use datafusion_physical_expr::projection::ProjectionExprs;
-    use datafusion_physical_plan::{Partitioning, SortOrderPushdownResult};
-
-    #[derive(Debug, Clone)]
-    struct OrderedExactMemorySource {
-        inner: MemorySourceConfig,
-    }
-
-    impl DataSource for OrderedExactMemorySource {
-        fn apply_expressions(
-            &self,
-            f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-        ) -> Result<TreeNodeRecursion> {
-            self.inner.apply_expressions(f)
-        }
-
-        fn open(
-            &self,
-            partition: usize,
-            context: Arc<TaskContext>,
-        ) -> Result<SendableRecordBatchStream> {
-            self.inner.open(partition, context)
-        }
-
-        fn fmt_as(
-            &self,
-            t: datafusion_physical_plan::DisplayFormatType,
-            f: &mut std::fmt::Formatter,
-        ) -> std::fmt::Result {
-            self.inner.fmt_as(t, f)
-        }
-
-        fn output_partitioning(&self) -> Partitioning {
-            self.inner.output_partitioning()
-        }
-
-        fn eq_properties(&self) -> EquivalenceProperties {
-            self.inner.eq_properties()
-        }
-
-        fn partition_statistics(
-            &self,
-            partition: Option<usize>,
-        ) -> Result<Arc<Statistics>> {
-            self.inner.partition_statistics(partition)
-        }
-
-        fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn DataSource>> {
-            let mut next = self.clone();
-            next.inner = next.inner.with_limit(limit);
-            Some(Arc::new(next))
-        }
-
-        fn fetch(&self) -> Option<usize> {
-            self.inner.fetch()
-        }
-
-        fn try_swapping_with_projection(
-            &self,
-            _projection: &ProjectionExprs,
-        ) -> Result<Option<Arc<dyn DataSource>>> {
-            Ok(None)
-        }
-
-        fn try_pushdown_sort(
-            &self,
-            order: &[PhysicalSortExpr],
-        ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
-            let ordering = LexOrdering::new(order.to_vec()).unwrap();
-            let inner = self
-                .inner
-                .clone()
-                .try_with_sort_information(vec![ordering])?;
-            Ok(SortOrderPushdownResult::Exact {
-                inner: Arc::new(Self { inner }),
-            })
-        }
-    }
+    use datafusion::datasource::source::DataSourceExec;
 
     let single_col = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     // Build side has duplicate keys (key 8 appears twice) and excludes key 9.
@@ -2978,5 +3191,83 @@ async fn test_sort_pushdown_hash_join_exact_fetch_returns_top_rows() -> Result<(
         "+---+---+",
     ];
     assert_batches_eq!(expected, &batches);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sort_pushdown_hash_join_inner_left_key_returns_top_rows() -> Result<()> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::source::DataSourceExec;
+
+    let single_col = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+    let nullable_batch = |vals: Vec<Option<i64>>| -> Result<RecordBatch> {
+        Ok(RecordBatch::try_new(
+            Arc::clone(&single_col),
+            vec![Arc::new(Int64Array::from(vals))],
+        )?)
+    };
+
+    let left_batch = nullable_batch(vec![None, Some(8), Some(8), Some(6), Some(4)])?;
+    let right_batch = nullable_batch(vec![None, Some(9), Some(8), Some(6), Some(5)])?;
+
+    for (null_equality, expected) in [
+        (
+            NullEquality::NullEqualsNothing,
+            vec![
+                "+---+", "| a |", "+---+", "| 8 |", "| 8 |", "| 6 |", "+---+",
+            ],
+        ),
+        (
+            NullEquality::NullEqualsNull,
+            vec![
+                "+---+", "| a |", "+---+", "|   |", "| 8 |", "| 8 |", "+---+",
+            ],
+        ),
+    ] {
+        let left = MemorySourceConfig::try_new_exec(
+            &[vec![left_batch.clone()]],
+            Arc::clone(&single_col),
+            None,
+        )?;
+        let right = Arc::new(DataSourceExec::new(Arc::new(OrderedExactMemorySource {
+            inner: MemorySourceConfig::try_new(
+                &[vec![right_batch.clone()]],
+                Arc::clone(&single_col),
+                None,
+            )?,
+        })));
+        let join = Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            eq_on_a(&single_col, &single_col),
+            None,
+            &JoinType::Inner,
+            Some(vec![0]),
+            PartitionMode::CollectLeft,
+            null_equality,
+            false,
+        )?);
+        // Order by left.a DESC NULLS FIRST; right.a is projected out.
+        let mut options = sort_expr("a", &single_col).options;
+        options.descending = true;
+        options.nulls_first = true;
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr {
+            expr: Arc::new(expressions::Column::new("a", 0)),
+            options,
+        }])
+        .unwrap();
+        let plan = sort_exec_with_fetch(ordering, Some(3), join);
+
+        let mut config = ConfigOptions::new();
+        config.optimizer.enable_sort_pushdown = true;
+        let optimized = PushdownSort::new().optimize(plan, &config)?;
+        assert_eq!(optimized.name(), "HashJoinExec");
+        assert_eq!(optimized.fetch(), Some(3));
+
+        let ctx = SessionContext::new();
+        let batches = collect(optimized, ctx.task_ctx()).await?;
+        assert_batches_eq!(expected, &batches);
+    }
+
     Ok(())
 }
