@@ -1,0 +1,12 @@
+name Q02
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- Two INT keys, 1M groups.
+SELECT a1k, b1k, count(*), sum(v) FROM int_group_keys GROUP BY a1k, b1k;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql

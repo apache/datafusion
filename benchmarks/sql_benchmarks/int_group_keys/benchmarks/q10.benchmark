@@ -1,0 +1,21 @@
+name Q10
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- Two BIGINT keys whose ranges fit one 64-bit word in the first half of the
+-- input and need 90 bits in the second: 2M groups, half of them from each half.
+SELECT k1, k2, count(*), sum(v)
+FROM (
+  SELECT
+    CASE WHEN rising < ${INT_GROUP_KEYS_ROWS:-50000000} / 100 THEN CAST(a1k AS BIGINT) ELSE wide1 END AS k1,
+    CASE WHEN rising < ${INT_GROUP_KEYS_ROWS:-50000000} / 100 THEN CAST(b1k AS BIGINT) ELSE wide2 END AS k2,
+    v
+  FROM int_group_keys
+)
+GROUP BY k1, k2;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql

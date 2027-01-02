@@ -1,0 +1,12 @@
+name Q08
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- Two BIGINT keys whose ranges need 90 bits together, so they cannot share one 64-bit word: 1M groups.
+SELECT wide1, wide2, count(*), sum(v) FROM int_group_keys GROUP BY wide1, wide2;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql

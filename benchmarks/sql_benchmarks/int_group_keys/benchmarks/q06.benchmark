@@ -1,0 +1,12 @@
+name Q06
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- A DATE and a BIGINT key, as a day and a store in TPC-DS: 1.1M groups.
+SELECT day, store, count(*), sum(v) FROM int_group_keys GROUP BY day, store;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql

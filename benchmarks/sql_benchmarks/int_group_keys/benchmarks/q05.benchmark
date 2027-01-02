@@ -1,0 +1,12 @@
+name Q05
+group int_group_keys
+
+load sql_benchmarks/int_group_keys/init/load.sql
+
+expect_plan AggregateExec
+
+run
+-- Four INT keys, 1M groups.
+SELECT a32, b32, c32, d32, count(*), sum(v) FROM int_group_keys GROUP BY a32, b32, c32, d32;
+
+cleanup sql_benchmarks/int_group_keys/init/cleanup.sql
