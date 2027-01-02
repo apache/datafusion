@@ -273,6 +273,13 @@ impl ScalarUDF {
         Ok(result)
     }
 
+    /// Whether evaluation depends on argument fields beyond their types.
+    ///
+    /// See [`ScalarUDFImpl::uses_argument_fields`] for the optimizer contract.
+    pub fn uses_argument_fields(&self) -> bool {
+        self.inner.uses_argument_fields()
+    }
+
     /// Determines which of the arguments passed to this function are evaluated eagerly
     /// and which may be evaluated lazily.
     ///
@@ -894,6 +901,36 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         false
     }
 
+    /// Whether evaluation depends on argument names, nullability, or metadata,
+    /// in addition to argument values and data types.
+    ///
+    /// Return `true` for functions such as `arrow_field` that inspect
+    /// [`ScalarFunctionArgs::arg_fields`]. DataFusion preserves column and
+    /// nested-field names and the nullability of arguments, including computed
+    /// arguments, across projection, filter, and common subexpression rewrites.
+    /// Common subexpression elimination and leaf extraction must not expose
+    /// generated names such as `__common_expr_N`, `__datafusion_extracted_N`,
+    /// or `__datafusion_leaf_N` to the function. Names of computed expressions
+    /// are otherwise unspecified and may change during simplification or
+    /// physical planning.
+    ///
+    /// Returning `true` limits logical optimizations, even for functions that
+    /// only read metadata. The optimizer:
+    ///
+    /// * Keeps predicates containing the call above their input instead of
+    ///   pushing them into a table scan or inferring them on another join key.
+    /// * Does not merge a projection containing the call with the one below it.
+    /// * Does not push TopK through a join if a sort key contains the call.
+    /// * Skips the call's arguments during common subexpression elimination
+    ///   and leaf extraction. Repeated calls can still be shared as a whole.
+    ///
+    /// The default is `false`, allowing value-preserving optimizations.
+    /// Using input types or nullability to infer the return field does not,
+    /// by itself, require opting in.
+    fn uses_argument_fields(&self) -> bool {
+        false
+    }
+
     /// Determines which of the arguments passed to this function are evaluated eagerly
     /// and which may be evaluated lazily.
     ///
@@ -1258,6 +1295,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn short_circuits(&self) -> bool {
         self.inner.short_circuits()
+    }
+
+    fn uses_argument_fields(&self) -> bool {
+        self.inner.uses_argument_fields()
     }
 
     fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {

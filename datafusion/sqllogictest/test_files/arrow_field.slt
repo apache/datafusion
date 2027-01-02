@@ -137,3 +137,138 @@ query I
 SELECT count(*) FROM table_with_metadata WHERE arrow_field(id)['nullable']
 ----
 3
+
+statement ok
+CREATE TABLE arrow_field_merge(id INT NOT NULL, x TEXT) AS VALUES (1, 'ab'), (2, 'Cd'), (3, NULL);
+
+# Extracting the repeated predicate must not change the CASE field observed by a UDF.
+query BB rowsort
+SELECT arrow_field(CASE WHEN x IS NOT NULL THEN x ELSE 'fallback' END)['nullable'], x IS NOT NULL FROM arrow_field_merge;
+----
+false false
+false true
+false true
+
+# Logical leaf extraction must not replace a nested field with a generated name.
+query TI rowsort
+SELECT arrow_field(s['value'])['name'], id + 1
+FROM (VALUES (1, {value: 100}), (2, {value: 200}), (3, {value: 300})) AS t(id, s)
+WHERE s['value'] < 250;
+----
+value 2
+value 3
+
+# Merging projections must preserve the fields of the replaced column references.
+query TI rowsort
+SELECT arrow_field(y)['name'], id + 1 FROM (SELECT upper(x) AS y, id FROM arrow_field_merge);
+----
+y 2
+y 3
+y 4
+
+# Filter pushdown must not replace the named argument with upper(x).
+query IT rowsort
+SELECT id, y FROM (SELECT id, upper(x) AS y FROM arrow_field_merge)
+WHERE arrow_field(y)['name'] = 'y' AND id < 3;
+----
+1 AB
+2 CD
+
+statement ok
+SET datafusion.explain.logical_plan_only = true;
+
+query TT
+EXPLAIN SELECT id, y FROM (SELECT id, upper(x) AS y FROM arrow_field_merge)
+WHERE arrow_field(y)['name'] = 'y' AND id < 3;
+----
+logical_plan
+01)Filter: get_field(arrow_field(y), Utf8("name")) = Utf8("y")
+02)--Projection: arrow_field_merge.id, upper(arrow_field_merge.x) AS y
+03)----Filter: arrow_field_merge.id < Int32(3)
+04)------TableScan: arrow_field_merge projection=[id, x]
+
+# CSE can share the whole call but must leave its argument in place.
+query TT
+EXPLAIN SELECT arrow_field(sha512(x))['name'] AS n, arrow_field(sha512(x))['nullable'] AS b, sha512(x) FROM arrow_field_merge;
+----
+logical_plan
+01)Projection: get_field(__common_expr_1, Utf8("name")) AS n, get_field(__common_expr_1, Utf8("nullable")) AS b, sha512(arrow_field_merge.x)
+02)--Projection: arrow_field(sha512(arrow_field_merge.x)) AS __common_expr_1, arrow_field_merge.x
+03)----TableScan: arrow_field_merge projection=[x]
+
+# A volatile argument makes the whole call unsafe to share.
+query TT
+EXPLAIN SELECT arrow_field(random())['name'], arrow_field(random())['nullable'] FROM arrow_field_merge;
+----
+logical_plan
+01)Projection: get_field(arrow_field(random()), Utf8("name")), get_field(arrow_field(random()), Utf8("nullable"))
+02)--TableScan: arrow_field_merge projection=[]
+
+statement ok
+SET datafusion.explain.logical_plan_only = false;
+
+# UNION inputs can have different names and nullability from its output.
+query I rowsort
+SELECT y FROM (SELECT id AS y FROM arrow_field_merge UNION ALL SELECT id AS z FROM arrow_field_merge)
+WHERE arrow_field(y)['name'] = 'y';
+----
+1
+1
+2
+2
+3
+3
+
+statement ok
+CREATE TABLE arrow_field_keys(j INT) AS VALUES (1), (2);
+
+# Join inference must not copy a predicate on id to the differently named key j.
+query II rowsort
+SELECT a.id, b.j FROM arrow_field_merge a LEFT JOIN arrow_field_keys b
+ON a.id = b.j AND arrow_field(a.id)['name'] = 'id';
+----
+1 1
+2 2
+3 NULL
+
+# Only the left join key carries metadata_key.
+query II rowsort
+SELECT a.id, b.j FROM table_with_metadata a LEFT JOIN arrow_field_keys b
+ON a.id = b.j AND arrow_metadata(a.id, 'metadata_key') = 'the id field';
+----
+1 1
+3 NULL
+NULL NULL
+
+query I rowsort
+SELECT a.id FROM arrow_field_merge a WHERE EXISTS (
+    SELECT 1 FROM arrow_field_keys b WHERE b.j = a.id AND arrow_field(a.id)['name'] = 'id'
+);
+----
+1
+2
+
+# Inlining y below the join would reverse the TopK ordering.
+query IT
+SELECT id, y FROM (
+    SELECT a.id, upper(a.x) AS y, b.j FROM arrow_field_merge a LEFT JOIN arrow_field_keys b ON a.id = b.j
+)
+ORDER BY CASE WHEN arrow_field(y)['name'] = 'y' THEN id ELSE -id END LIMIT 1;
+----
+1 AB
+
+# The sort key only reveals the field-sensitive call after resolving o.
+query IT
+SELECT id, y FROM (
+    SELECT id, y, CASE WHEN arrow_field(y)['name'] = 'y' THEN id ELSE -id END AS o
+    FROM (SELECT a.id, upper(a.x) AS y, b.j FROM arrow_field_merge a LEFT JOIN arrow_field_keys b ON a.id = b.j)
+)
+ORDER BY o LIMIT 1;
+----
+1 AB
+
+statement ok
+DROP TABLE arrow_field_keys;
+
+statement ok
+DROP TABLE arrow_field_merge;

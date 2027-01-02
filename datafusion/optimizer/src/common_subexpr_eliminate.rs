@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use crate::optimizer::ApplyOrder;
-use crate::utils::NamePreserver;
+use crate::utils::{NamePreserver, uses_argument_fields};
 use datafusion_common::alias::AliasGenerator;
 
 use datafusion_common::cse::{CSE, CSEController, FoundCommonNodes};
@@ -764,7 +764,20 @@ impl CSEController for ExprCSEController<'_> {
     // lambda body as conditional. So CSE never extracts a subtree with a lambda
     // variable that the subtree does not bind.
     fn is_valid(node: &Expr) -> bool {
+        // Opaque calls bypass both child validity checks and lambda scoping.
+        if Self::is_opaque(node) {
+            return !node
+                .exists(|e| {
+                    Ok(e.is_volatile_node()
+                        || matches!(e, Expr::Lambda(_) | Expr::LambdaVariable(_)))
+                })
+                .expect("expression traversal is infallible");
+        }
         !node.is_volatile_node()
+    }
+
+    fn is_opaque(node: &Expr) -> bool {
+        uses_argument_fields(node)
     }
 
     fn is_ignored(&self, node: &Expr) -> bool {

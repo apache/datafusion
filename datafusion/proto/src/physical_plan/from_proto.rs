@@ -244,6 +244,7 @@ pub fn parse_physical_expr_with_converter(
                 nullable,
                 return_field_name,
                 return_field_metadata,
+                arg_fields,
             } = e;
             let (expr_name, udf) = match (function, fun_definition) {
                 (
@@ -296,13 +297,21 @@ pub fn parse_physical_expr_with_converter(
             )
             .with_metadata(return_field_metadata.clone());
 
-            Arc::new(ScalarFunctionExpr::new(
+            let mut expr = ScalarFunctionExpr::new(
                 expr_name.as_str(),
                 scalar_fun_def,
                 args,
                 Arc::new(return_field),
                 config_options,
-            ))
+            );
+            if !arg_fields.is_empty() {
+                let fields = arg_fields
+                    .iter()
+                    .map(|field| Field::try_from(field).map(Arc::new))
+                    .collect::<Result<_, _>>()?;
+                expr = expr.with_arg_fields(fields)?;
+            }
+            Arc::new(expr)
         }
         ExprType::HigherOrderUdf(e) => {
             let func = match (&e.function, &e.fun_definition) {

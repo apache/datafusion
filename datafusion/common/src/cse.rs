@@ -175,6 +175,19 @@ pub trait CSEController {
     // be extracted.)
     fn is_valid(node: &Self::Node) -> bool;
 
+    /// Whether to skip this node's children. The node itself can still be
+    /// extracted, so [`Self::is_valid`] must account for the skipped children.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn is_opaque(_node: &Self::Node) -> bool {
+        false
+    }
+
     // Returns true if a node should be ignored during CSE. Contrary to validity of a node,
     // it is not propagated up.
     fn is_ignored(&self, node: &Self::Node) -> bool;
@@ -346,6 +359,10 @@ where
             .push(VisitRecord::EnterMark(self.down_index));
         self.down_index += 1;
 
+        if C::is_opaque(node) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+
         // If a node can short-circuit then some of its children might not be executed so
         // count the occurrence either normal or conditional.
         Ok(if self.conditional {
@@ -496,6 +513,9 @@ where
             }
         }
 
+        if C::is_opaque(&node) {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
         Ok(Transformed::no(node))
     }
 

@@ -809,6 +809,27 @@ SELECT avg(x) FROM (VALUES (CAST(1 AS DECIMAL(10, 2))), (CAST(2 AS DECIMAL(10, 2
 
 [#27786]: https://github.com/apache/datafusion/pull/27786
 
+### Scalar UDFs that inspect argument fields during evaluation
+
+If your UDF's result depends on argument names, nullability, or metadata in
+`ScalarFunctionArgs::arg_fields`, override `ScalarUDFImpl::uses_argument_fields`
+to return `true` ([#27947]). Otherwise, the optimizer may replace an argument
+with an equal value from a differently named column. Keep the default `false`
+if you only inspect fields to infer the return type or nullability.
+
+If you wrap another `ScalarUDFImpl`, forward the method to the wrapped function:
+
+```rust,ignore
+fn uses_argument_fields(&self) -> bool {
+    self.inner.uses_argument_fields()
+}
+```
+
+The new `uses_argument_fields` field changes the layout of `FFI_ScalarUDF`.
+Rebuild both sides of the FFI boundary against 57.0.0.
+
+[#27947]: https://github.com/apache/datafusion/pull/27947
+
 ### `FFI_ScalarUDF` passes scalar arguments as scalars
 
 `FFI_ScalarUDF::invoke_with_args` now takes its arguments as

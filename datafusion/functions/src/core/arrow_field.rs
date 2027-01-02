@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[user_doc(
     doc_section(label = "Other Functions"),
-    description = "Returns a struct containing the Arrow field information of the expression, including name, data type, nullability, and metadata.",
+    description = "Returns a struct containing the Arrow field information of the expression, including name, data type, nullability, and metadata. Column and nested-field names are preserved. Names of computed expressions are unspecified and can change with query optimization.",
     syntax_example = "arrow_field(expression)",
     sql_example = r#"```sql
 > select arrow_field(1);
@@ -88,6 +88,10 @@ impl ScalarUDFImpl for ArrowFieldFunc {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn uses_argument_fields(&self) -> bool {
+        true
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {

@@ -1131,6 +1131,7 @@ message PhysicalScalarUdfNode {
   bool nullable = 5;
   string return_field_name = 6;
   map<string, string> return_field_metadata = 7;
+  repeated datafusion_common.Field arg_fields = 9;
 }
 
 message PhysicalHigherOrderUdfNode {

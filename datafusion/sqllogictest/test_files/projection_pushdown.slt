@@ -2713,6 +2713,16 @@ SET datafusion.execution.target_partitions = 4;
 statement ok
 SET datafusion.execution.batch_size = 2;
 
+# A repartition may split the projection but must not change argument names.
+query TI rowsort
+SELECT arrow_field(s['value'])['name'], id + 1 FROM leaf_split;
+----
+value 2
+value 3
+value 4
+value 5
+value 6
+
 # The scan must read only the `value` leaf. A plan holding a bare `s` in the
 # `DataSourceExec` projection means the whole struct is being read.
 query TT
@@ -2824,6 +2834,18 @@ FROM leaf_split ORDER BY v;
 [c!] 200 beta 2
 [h!, i!] 250 epsilon 5
 [g!] 300 delta 4
+
+# Field preservation also applies inside lambda bodies.
+query ?ITI
+SELECT array_transform(tags, label -> concat(label, arrow_field(s['value'])['name'], arrow_field(s['label'])['name'])) AS a,
+       s['value'] AS v, s['label'] AS l, id
+FROM leaf_split ORDER BY v;
+----
+[avaluelabel, bvaluelabel] 100 alpha 1
+[dvaluelabel, evaluelabel, fvaluelabel] 150 gamma 3
+[cvaluelabel] 200 beta 2
+[hvaluelabel, ivaluelabel] 250 epsilon 5
+[gvaluelabel] 300 delta 4
 
 # A leaf expression inside the lambda body, rather than beside it: the split has
 # to find it through `LambdaExpr` before the parameter rebase even applies.

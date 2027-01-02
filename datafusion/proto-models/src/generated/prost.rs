@@ -1742,6 +1742,8 @@ pub struct PhysicalScalarUdfNode {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    #[prost(message, repeated, tag = "9")]
+    pub arg_fields: ::prost::alloc::vec::Vec<super::datafusion_common::Field>,
     /// `name` resolves through `FunctionRegistry` or the legacy
     /// `PhysicalExtensionCodec` (using `fun_definition`). `extension` resolves
     /// through `ProtoDecoderRegistry` and must not be paired with `fun_definition`.
