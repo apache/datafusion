@@ -447,7 +447,7 @@ mod file_scan_config_serde {
             .encode(&custom_config)
             .expect_err("custom expression adapter must not be dropped");
         assert!(
-            err.to_string().contains("expr_adapter_factory"),
+            err.to_string().contains("PhysicalExprAdapterFactory"),
             "unexpected error: {err}"
         );
         Ok(())
