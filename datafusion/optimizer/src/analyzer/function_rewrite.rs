@@ -10,9 +10,9 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, Result};
 
 use crate::utils::{NamePreserver, merge_into_schema};
-use datafusion_expr::LogicalPlan;
 use datafusion_expr::expr_rewriter::FunctionRewrite;
 use datafusion_expr::utils::merge_schema;
+use datafusion_expr::{Expr, LogicalPlan};
 use std::sync::Arc;
 
 /// Analyzer rule that invokes [`FunctionRewrite`]s on expressions
@@ -54,7 +54,7 @@ impl ApplyFunctionRewrites {
 
         let name_preserver = NamePreserver::new(&plan);
 
-        plan.map_expressions(|expr| {
+        let mut rewrite_expr = |expr: Expr| {
             let original_name = name_preserver.save(&expr);
 
             // recursively transform the expression, applying the rewrites at each step
@@ -69,6 +69,16 @@ impl ApplyFunctionRewrites {
             })?;
 
             Ok(transformed_expr.update_data(|expr| original_name.restore(expr)))
+        };
+
+        plan.map_expressions(|expr| {
+            // Preserve the names of grouping set members, not of the grouping set itself.
+            // An aliased grouping set is no longer recognized as a grouping set.
+            if let Expr::GroupingSet(_) = &expr {
+                expr.map_children(&mut rewrite_expr)
+            } else {
+                rewrite_expr(expr)
+            }
         })
     }
 }
