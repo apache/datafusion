@@ -263,6 +263,27 @@ SELECT file_row_index() AS r, column1 + 1 FROM parquet_table ORDER BY r DESC LIM
 4 51
 3 41
 
+# `OFFSET n LIMIT m` leaves the leaf stranded in a projection above a
+# `GlobalLimitExec` (and a `CoalescePartitionsExec` across file groups). The
+# split descends past those transparent hosts so the leaf reaches the scan;
+# without it this errored with "file_row_index() is source dependent".
+# `OFFSET/LIMIT` fixes no row order, so compare as a set with `rowsort`.
+query II rowsort
+SELECT file_row_index() AS r, column1 FROM parquet_table OFFSET 1 LIMIT 3
+----
+1 20
+2 30
+3 40
+
+# The same, with the leaf wrapped in a computation that must stay above the
+# scan: only the `file_row_index()` sub-expression descends.
+query II rowsort
+SELECT file_row_index() + 1 AS r, column1 FROM parquet_table OFFSET 1 LIMIT 3
+----
+2 20
+3 30
+4 40
+
 # Shapes that already worked must keep working: the leaf rules extract from
 # `Filter`, `Sort` and `Aggregate`, so those never depended on this fix.
 query I

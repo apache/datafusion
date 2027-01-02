@@ -142,6 +142,13 @@ impl ExecutionPlan for CoalescePartitionsExec {
         vec![&self.input]
     }
 
+    fn leaf_split_transparent_child(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        // Merging partitions concatenates rows, never touching columns, so a
+        // projection that only appends columns below it leaves the output
+        // columns unchanged.
+        Some(&self.input)
+    }
+
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }

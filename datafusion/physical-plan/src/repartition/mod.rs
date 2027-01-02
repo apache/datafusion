@@ -1740,6 +1740,15 @@ impl ExecutionPlan for RepartitionExec {
         vec![&self.input]
     }
 
+    fn leaf_split_transparent_child(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        // Hash and Range partitioning reference columns by index, which would
+        // have to be remapped against the rewritten child schema. Round robin
+        // carries no column references and is what `EnsureRequirements` inserts
+        // above a scan, so only it is transparent to an appending projection.
+        matches!(self.partitioning(), Partitioning::RoundRobinBatch(_))
+            .then_some(&self.input)
+    }
+
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,

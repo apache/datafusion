@@ -161,6 +161,12 @@ impl ExecutionPlan for GlobalLimitExec {
         vec![&self.input]
     }
 
+    fn leaf_split_transparent_child(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        // A limit drops rows, never columns, so a projection that only appends
+        // columns below it leaves the limit's own output unchanged.
+        Some(&self.input)
+    }
+
     fn required_input_distribution(&self) -> Vec<Distribution> {
         self.input_distribution_requirements().into_per_child()
     }

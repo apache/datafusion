@@ -946,6 +946,20 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
         Ok(None)
     }
 
+    /// If a leaf expression (one that must be evaluated at the scan, e.g.
+    /// `file_row_index()`) is being pushed towards the leaves, the child it may
+    /// descend past this operator into — otherwise `None`.
+    ///
+    /// Returning `Some` asserts this operator neither drops nor reorders its
+    /// input columns, so a projection that only *appends* columns to the child
+    /// can descend past it without the operator's own output changing. An
+    /// operator that reads its input columns (e.g. a merge's ordering) may still
+    /// be transparent, but the rule rewriting the plan is then responsible for
+    /// remapping those references against the rewritten child schema.
+    fn leaf_split_transparent_child(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        None
+    }
+
     /// Collect filters that this node can push down to its children.
     /// Filters that are being pushed down from parents are passed in,
     /// and the node may generate additional filters to push down.
