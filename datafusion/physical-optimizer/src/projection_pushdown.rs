@@ -24,11 +24,13 @@ use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
+use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties,
     ReplaceChildrenOptions,
@@ -69,11 +71,12 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
             .map(|t| t.data)?;
 
         // Push what can already descend, then split the projections that are
-        // stuck above a `RepartitionExec`. The split needs no cleanup pass of
-        // its own: the outer projection it leaves either keeps every expression
-        // a plain column, and is then no narrower than the widened child, or it
-        // narrows and holds a computed one. `RepartitionExec` declines both, it
-        // is not removable because it renames, and nothing else moved.
+        // stuck above a chain of column-transparent operators (a repartition, a
+        // coalesce, a limit, a merge) that decline an ordinary swap. The split
+        // needs no cleanup pass of its own: the outer projection it leaves either
+        // keeps every expression a plain column, and is then no narrower than the
+        // widened child, or it narrows and holds a computed one. The transparent
+        // hosts decline both, are not removable, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         // `OutputRequirementExec` declares the ordering of the query. In a plan
         // without one, an operator that needs a global ordering, such as a sort or a
@@ -760,8 +763,8 @@ fn lower_projection(
     ProjectionExec::try_new(lower_exprs, Arc::clone(child))
 }
 
-/// Returns `projection` over its repartition of `new_child`, which outputs what
-/// [`lower_projection`] of `child` does.
+/// Returns `projection` over the transparent host chain rebuilt on `new_child`,
+/// which outputs what [`lower_projection`] of `child` does.
 fn rebuild_split(
     projection: &ProjectionExec,
     leaves: &[Arc<dyn PhysicalExpr>],
@@ -793,10 +796,43 @@ fn rebuild_split(
     // be recomputed rather than carried over.
     let mut new_top = new_child;
     for host in hosts.iter().rev() {
-        new_top = Arc::clone(host).replace_children(
-            vec![new_top],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )?;
+        if let Some(spm) = host.downcast_ref::<SortPreservingMergeExec>() {
+            // The merge reads its sort-key columns by index. The split may have
+            // dropped or reordered the child's columns, so remap the ordering
+            // against the rewritten child (the same rewrite the outer projection
+            // gets) before rebuilding the merge on top of it. The merge is only a
+            // host when an ancestor needs its order, which keeps the sort-key
+            // columns in the projection being split (and thus in the passthrough
+            // set), so the rewrite never lands on a dropped one.
+            let remapped = spm
+                .expr()
+                .iter()
+                .map(|sort_expr| {
+                    Ok(PhysicalSortExpr {
+                        expr: rewrite_outer_expr(
+                            Arc::clone(&sort_expr.expr),
+                            leaves,
+                            passthrough_indices,
+                            child_schema.fields().len(),
+                        )?,
+                        options: sort_expr.options,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let ordering = LexOrdering::new(remapped).ok_or_else(|| {
+                internal_datafusion_err!(
+                    "projection split produced an empty merge ordering"
+                )
+            })?;
+            new_top = Arc::new(
+                SortPreservingMergeExec::new(ordering, new_top).with_fetch(spm.fetch()),
+            );
+        } else {
+            new_top = Arc::clone(host).replace_children(
+                vec![new_top],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+        }
     }
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.

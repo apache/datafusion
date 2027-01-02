@@ -950,12 +950,14 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// `file_row_index()`) is being pushed towards the leaves, the child it may
     /// descend past this operator into — otherwise `None`.
     ///
-    /// Returning `Some` asserts this operator neither drops nor reorders its
-    /// input columns, so a projection that only *appends* columns to the child
-    /// can descend past it without the operator's own output changing. An
-    /// operator that reads its input columns (e.g. a merge's ordering) may still
-    /// be transparent, but the rule rewriting the plan is then responsible for
-    /// remapping those references against the rewritten child schema.
+    /// Returning `Some` asserts this operator's behaviour does not depend on the
+    /// identity or position of its input columns: the rule may rewrite the child
+    /// to drop, reorder, and append columns, and the operator still behaves the
+    /// same. Its output schema follows the rewritten child, and the rule restores
+    /// the original columns with a projection on top. An operator that reads its
+    /// input columns (e.g. a merge's ordering) may still return `Some`, but the
+    /// rule rewriting the plan is then responsible for remapping those references
+    /// against the rewritten child schema.
     fn leaf_split_transparent_child(&self) -> Option<&Arc<dyn ExecutionPlan>> {
         None
     }

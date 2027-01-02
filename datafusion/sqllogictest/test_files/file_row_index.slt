@@ -284,6 +284,75 @@ SELECT file_row_index() + 1 AS r, column1 FROM parquet_table OFFSET 1 LIMIT 3
 3 30
 4 40
 
+# Two pre-sorted files with interleaved values, so the scan has several file
+# groups and a merge has real work reassembling the global order.
+statement ok
+COPY (SELECT column1 AS x, column2 AS c FROM (VALUES (100, 0), (101, 2), (102, 4), (103, 6), (104, 8)) ORDER BY c)
+TO 'test_files/scratch/file_row_index/spm_table/a.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT column1 AS x, column2 AS c FROM (VALUES (200, 1), (201, 3), (202, 5), (203, 7), (204, 9)) ORDER BY c)
+TO 'test_files/scratch/file_row_index/spm_table/b.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE spm_two(x int, c int)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/file_row_index/spm_table/';
+
+# jayzhan211's reported shape (PR #27669 review): an outer `ORDER BY c` places a
+# `SortPreservingMergeExec` below the `OFFSET/LIMIT`, so the marker's projection
+# is stranded above the merge. Before this fix the query errored with
+# "file_row_index() is source dependent and cannot be evaluated directly"; the
+# split now descends past the merge so the marker reaches the scan. The outer
+# sort defeats the logical leaf pushdown, so this reproduces at default settings
+# and exercises the physical split. Because the merge reassembles the global
+# order by `c`, `OFFSET/LIMIT` is deterministic, and the per-file marker travels
+# up unchanged. (`x` is dropped, so the split moves `c` to a new column index and
+# `rebuild_split` remaps the merge's ordering onto it.)
+query II
+SELECT r, c FROM (SELECT file_row_index() AS r, c FROM spm_two OFFSET 3 LIMIT 4) ORDER BY c
+----
+1 3
+2 4
+2 5
+3 6
+
+# The same, but the outer query drops `c`. The merge still orders by `c`, so the
+# split keeps `c` in the scan and the projection on top drops it. Exercises the
+# marker reaching the scan past the merge when the output does not carry the sort
+# key.
+query I
+SELECT r FROM (SELECT file_row_index() AS r, c FROM spm_two OFFSET 3 LIMIT 4) ORDER BY c
+----
+1
+2
+2
+3
+
+# A `CoalescePartitionsExec` host across real file groups (no ordering): the
+# marker must reach the scan through it. Turning off the logical leaf pushdown
+# forces the physical split, and a `LIMIT` above the row count keeps every row,
+# so the set is fixed even though `CoalescePartitionsExec` fixes no order.
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query II rowsort
+SELECT file_row_index() AS r, c FROM spm_two LIMIT 100
+----
+0 0
+0 1
+1 2
+1 3
+2 4
+2 5
+3 6
+3 7
+4 8
+4 9
+
+statement ok
+RESET datafusion.optimizer.enable_leaf_expression_pushdown;
+
 # Shapes that already worked must keep working: the leaf rules extract from
 # `Filter`, `Sort` and `Aggregate`, so those never depended on this fix.
 query I
