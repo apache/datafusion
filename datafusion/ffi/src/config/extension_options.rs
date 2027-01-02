@@ -189,8 +189,16 @@ impl FFI_ExtensionOptions {
     pub fn add_config<C: ConfigExtension>(&mut self, config: &C) -> Result<()> {
         for entry in config.entries() {
             if let Some(value) = entry.value {
-                let key = format!("{}.{}", C::PREFIX, entry.key);
-                self.set(key.as_str(), value.as_str())?;
+                if entry
+                    .key
+                    .split_once('.')
+                    .is_some_and(|(prefix, _)| prefix == C::PREFIX)
+                {
+                    self.set(entry.key.as_str(), value.as_str())?;
+                } else {
+                    let key = format!("{}.{}", C::PREFIX, entry.key);
+                    self.set(key.as_str(), value.as_str())?;
+                }
             }
         }
 
@@ -275,5 +283,21 @@ mod tests {
 
         // check overwritten value
         assert_eq!(my_config.baz_count, 42);
+
+        let mut entries: Vec<_> = config
+            .entries()
+            .into_iter()
+            .filter(|entry| !entry.key.starts_with("datafusion."))
+            .map(|entry| (entry.key, entry.value))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("my_config.baz_count".to_string(), Some("42".to_string())),
+                ("my_config.foo_to_bar".to_string(), Some("true".to_string())),
+            ],
+            "list: keys are not prefixed with the FFI namespace"
+        );
     }
 }

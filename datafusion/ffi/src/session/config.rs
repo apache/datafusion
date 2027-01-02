@@ -130,10 +130,27 @@ impl TryFrom<&FFI_SessionConfig> for SessionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ExtensionOptionsFFIProvider;
+    use datafusion_common::config::ConfigExtension;
+    use datafusion_common::extensions_options;
+
+    extensions_options! {
+        struct ExternalConfig {
+            base_number: usize, default = 1000
+        }
+    }
+
+    impl ConfigExtension for ExternalConfig {
+        const PREFIX: &'static str = "external_config";
+    }
 
     #[test]
     fn test_round_trip_ffi_session_config() -> Result<()> {
-        let session_config = SessionConfig::new();
+        let mut session_config =
+            SessionConfig::new().with_option_extension(ExternalConfig::default());
+        session_config
+            .options_mut()
+            .set("external_config.base_number", "7")?;
         let original_options = session_config.options().entries();
 
         let mut ffi_config: FFI_SessionConfig = (&session_config).into();
@@ -143,8 +160,16 @@ mod tests {
         let foreign_config: SessionConfig = (&ffi_config).try_into()?;
 
         let returned_options = foreign_config.options().entries();
-
         assert_eq!(original_options.len(), returned_options.len());
+
+        let returned: ExternalConfig = foreign_config
+            .options()
+            .local_or_ffi_extension()
+            .expect("foreign config has the extension");
+        assert_eq!(
+            returned.base_number, 7,
+            "local extension value crosses the boundary"
+        );
 
         Ok(())
     }

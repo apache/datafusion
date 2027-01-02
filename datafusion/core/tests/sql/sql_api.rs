@@ -3,8 +3,11 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion::prelude::*;
+use datafusion_common::config::ConfigExtension;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{TableReference, assert_batches_eq, assert_contains};
+use datafusion_common::{
+    Result, TableReference, assert_batches_eq, assert_contains, extensions_options,
+};
 use datafusion_expr::dml::MergeIntoOp;
 use datafusion_expr::{Expr, LogicalPlan, WriteOp};
 
@@ -345,4 +348,51 @@ async fn invalid_wrapped_negation_fails_during_planning() {
         err.strip_backtrace(),
         "Unary operator '-' only supports signed numeric, interval and timestamp types"
     );
+}
+
+extensions_options! {
+    struct MyExtension {
+        batch_limit: usize, default = 1
+    }
+}
+
+impl ConfigExtension for MyExtension {
+    const PREFIX: &'static str = "my_ext";
+}
+
+#[tokio::test]
+async fn extension_option_set_and_show_by_full_key() -> Result<()> {
+    let config = SessionConfig::new()
+        .with_information_schema(true)
+        .with_option_extension(MyExtension::default());
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql("SET my_ext.batch_limit = 10")
+        .await?
+        .collect()
+        .await?;
+
+    let show = ctx.sql("SHOW my_ext.batch_limit").await?.collect().await?;
+    assert_batches_eq!(
+        [
+            "+--------------------+-------+",
+            "| name               | value |",
+            "+--------------------+-------+",
+            "| my_ext.batch_limit | 10    |",
+            "+--------------------+-------+",
+        ],
+        &show
+    );
+
+    let err = ctx
+        .sql("SHOW batch_limit")
+        .await?
+        .collect()
+        .await
+        .expect_err("SHOW: bare key is not a variable");
+    assert_eq!(
+        err.strip_backtrace(),
+        "Error during planning: 'batch_limit' is not a variable which can be viewed with 'SHOW'",
+        "SHOW: bare key is rejected like in SET"
+    );
+    Ok(())
 }
