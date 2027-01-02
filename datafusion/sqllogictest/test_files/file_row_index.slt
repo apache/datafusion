@@ -253,6 +253,17 @@ physical_plan
 02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/parquet_table/data.parquet]]}, projection=[column1, CAST(__datafusion_file_row_index@1 AS Int64;N) as __datafusion_leaf_0], file_type=parquet
 
+# `input_file_name()` and `file_row_index()` are volatile only to prevent
+# constant folding, so two uses of one alias still merge into the scan.
+query TT
+EXPLAIN SELECT i AS i1, i AS i2, f AS f1, f AS f2
+FROM (SELECT file_row_index() AS i, input_file_name() AS f FROM parquet_table)
+----
+logical_plan
+01)Projection: file_row_index() AS i1, file_row_index() AS i2, input_file_name() AS f1, input_file_name() AS f2
+02)--TableScan: parquet_table projection=[]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/file_row_index/parquet_table/data.parquet]]}, projection=[CAST(__datafusion_file_row_index@1 AS Int64;N) as i1, CAST(__datafusion_file_row_index@1 AS Int64;N) as i2, input_file_name() as f1, input_file_name() as f2], file_type=parquet
+
 # `ORDER BY ... LIMIT` is a TopK that sorts on a column the split produced,
 # with `preserve_partitioning=[true]`, so it runs above the repartition on the
 # rewritten schema. No dynamic filter reaches the scan here: that needs the
