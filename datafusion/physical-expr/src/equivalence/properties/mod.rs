@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod dependency; // Submodule containing DependencyMap and Dependencies
-mod functional_dependency; // Submodule containing FunctionalDependency
+mod functional_dependency; // Functional dependency propagation
 mod joins; // Submodule containing join_equivalence_properties
 mod union; // Submodule containing calculate_union
 mod walk; // Submodule containing SortKeyWalk
@@ -20,7 +20,6 @@ use self::dependency::{
     Dependencies, DependencyMap, construct_prefix_orderings,
     generate_dependency_orderings, referred_dependencies,
 };
-use self::functional_dependency::FunctionalDependency;
 use self::walk::SortKeyWalk;
 use crate::equivalence::ordering::ExplicitNullsOrdering;
 use crate::equivalence::{
@@ -32,6 +31,7 @@ use crate::{
     ConstExpr, LexOrdering, LexRequirement, PhysicalExpr, PhysicalSortExpr,
     PhysicalSortRequirement,
 };
+use datafusion_common::FunctionalDependencies;
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
@@ -74,7 +74,7 @@ type ColumnRanges = IndexMap<usize, Interval, DefaultHashBuilder>;
 /// | Orderings              | `[a ASC, b DESC]` after a sort            | An [`OrderingEquivalenceClass`]                                     |
 /// | Groupings              | `[a, b]` declared by a custom data source | A [`GroupingEquivalenceClass`]                                      |
 /// | Constraints            | A primary key or unique constraint        | [`Constraints`]                                                     |
-/// | Functional dependencies | `i_id -> i_name` after joining on `s_item = i_id` | A list of `FunctionalDependency`s                    |
+/// | Functional dependencies | `i_id -> i_name` after joining on `s_item = i_id` | [`FunctionalDependencies`]                    |
 ///
 /// [`EquivalenceClass`]: crate::equivalence::EquivalenceClass
 /// [Required orderings]: #required-orderings
@@ -404,10 +404,10 @@ pub struct EquivalenceProperties {
     /// across all output partitions, since operators that merge partitions
     /// keep them.
     constraints: Constraints,
-    /// Functional dependencies between columns that hold across all output
-    /// partitions. Constraints imply further dependencies that are not stored
-    /// here.
-    functional_dependencies: Vec<FunctionalDependency>,
+    /// Functional dependencies that hold across all output partitions.
+    /// Constraints imply further dependencies that are not stored here.
+    /// Uses the same equality semantics as equivalent columns.
+    functional_dependencies: FunctionalDependencies,
     /// Schema associated with this object.
     schema: SchemaRef,
     /// Trusted bounds for non-null integer values, independent of estimate precision.
@@ -525,7 +525,7 @@ impl EquivalenceProperties {
             oeq_cache: OrderingEquivalenceCache::default(),
             geq_cache: GroupingEquivalenceClass::default(),
             constraints: Constraints::default(),
-            functional_dependencies: vec![],
+            functional_dependencies: FunctionalDependencies::empty(),
             schema,
             column_ranges: None,
         }
@@ -562,7 +562,7 @@ impl EquivalenceProperties {
             geq_cache: GroupingEquivalenceClass::default(),
             eq_group,
             constraints: Constraints::default(),
-            functional_dependencies: vec![],
+            functional_dependencies: FunctionalDependencies::empty(),
             schema,
             column_ranges: None,
         }

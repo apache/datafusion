@@ -341,14 +341,18 @@ impl<'a> SortKeyWalk<'a> {
                     continue;
                 }
                 let determined = dependency
-                    .determinant
+                    .source_indices
                     .iter()
                     .all(|&idx| column(idx).is_some_and(|expr| self.is_fixed(&expr)));
                 if !determined {
                     continue;
                 }
                 self.applied_dependencies[idx] = true;
-                for expr in dependency.dependents.iter().filter_map(|&idx| column(idx)) {
+                for expr in dependency
+                    .target_indices
+                    .iter()
+                    .filter_map(|&idx| column(idx))
+                {
                     if !self.is_fixed(&expr) {
                         self.insert_pinned(expr);
                         found = true;

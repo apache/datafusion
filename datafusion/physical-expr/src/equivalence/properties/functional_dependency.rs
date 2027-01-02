@@ -9,50 +9,27 @@ use crate::PhysicalExpr;
 use crate::equivalence::ProjectionMapping;
 use crate::expressions::Column;
 
-use datafusion_common::{Constraint, HashMap};
+use datafusion_common::{FunctionalDependencies, HashMap, JoinType, NullEquality};
 
-/// A functional dependency `determinant -> dependents` between the columns of
-/// an [`EquivalenceProperties`], identified by their indices in its schema.
-///
-/// Any two rows that have the same values (NULLs included) in every
-/// `determinant` column also have the same values in every `dependents`
-/// column.
-///
-/// "Same" is the equality that [`EquivalenceProperties`] already uses for
-/// equivalent columns, under which `+0.0` and `-0.0` are equal. An ordering on
-/// a column that a join key equates with another therefore does not order the
-/// two zeros either, and a dependency inherits that: it does not distinguish
-/// them.
-///
-/// This overlaps with [`datafusion_common::FunctionalDependencies`]; see
-/// <https://github.com/apache/datafusion/issues/28365> for merging the two.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct FunctionalDependency {
-    pub(super) determinant: Vec<usize>,
-    pub(super) dependents: Vec<usize>,
-}
+#[cfg(test)]
+use datafusion_common::FunctionalDependence;
 
-impl FunctionalDependency {
-    /// Returns the dependency over a schema whose columns are shifted by
-    /// `offset`, as the right side of a join.
-    fn with_offset(mut self, offset: usize) -> Self {
-        self.determinant.iter_mut().for_each(|idx| *idx += offset);
-        self.dependents.iter_mut().for_each(|idx| *idx += offset);
-        self
-    }
+#[cfg(test)]
+fn physical_dependency(
+    source_indices: Vec<usize>,
+    target_indices: Vec<usize>,
+) -> FunctionalDependence {
+    FunctionalDependence::new(source_indices, target_indices, true)
+        .with_null_equality(NullEquality::NullEqualsNull)
 }
 
 impl EquivalenceProperties {
     /// Adds `dependencies`, skipping the ones that are already known.
     pub(super) fn add_functional_dependencies(
         &mut self,
-        dependencies: impl IntoIterator<Item = FunctionalDependency>,
+        dependencies: FunctionalDependencies,
     ) {
-        for dependency in dependencies {
-            if !self.functional_dependencies.contains(&dependency) {
-                self.functional_dependencies.push(dependency);
-            }
-        }
+        self.functional_dependencies.extend_unique(dependencies);
     }
 
     /// Returns the functional dependencies that the output of a plan node
@@ -61,39 +38,47 @@ impl EquivalenceProperties {
     ///
     /// A unique constraint only counts when none of its columns is nullable,
     /// since rows with a NULL in a unique column may still be equal in it.
-    fn all_functional_dependencies(&self) -> Vec<FunctionalDependency> {
+    fn all_functional_dependencies(&self) -> FunctionalDependencies {
         let num_columns = self.schema.fields().len();
-        let keys = self.constraints.iter().filter_map(|constraint| {
-            let (Constraint::PrimaryKey(indices) | Constraint::Unique(indices)) =
-                constraint;
-            let non_nullable = || {
-                indices.iter().all(|&idx| {
+        let keys = FunctionalDependencies::new_from_constraints(
+            Some(&self.constraints),
+            num_columns,
+        );
+
+        let keys = keys.filter_map(|mut dependency| {
+            if dependency.source_indices.is_empty()
+                || dependency
+                    .source_indices
+                    .iter()
+                    .any(|&idx| idx >= num_columns)
+                || !dependency.is_valid_across_nulls_with(|idx| {
                     self.schema
                         .fields()
                         .get(idx)
-                        .is_some_and(|f| !f.is_nullable())
+                        .is_some_and(|field| !field.is_nullable())
                 })
-            };
-            let valid = !indices.is_empty()
-                && indices.iter().all(|&idx| idx < num_columns)
-                && (matches!(constraint, Constraint::PrimaryKey(_)) || non_nullable());
-            if !valid {
+            {
                 return None;
             }
-            let dependents = (0..num_columns)
-                .filter(|idx| !indices.contains(idx))
-                .collect::<Vec<_>>();
-            // A key over every column determines nothing.
-            (!dependents.is_empty()).then(|| FunctionalDependency {
-                determinant: indices.clone(),
-                dependents,
-            })
+
+            dependency
+                .target_indices
+                .retain(|idx| !dependency.source_indices.contains(idx));
+
+            if dependency.target_indices.is_empty() {
+                return None;
+            }
+
+            dependency.nullable = true;
+            dependency.null_equality = NullEquality::NullEqualsNull;
+            dependency.mode = datafusion_common::Dependency::Multi;
+
+            Some(dependency)
         });
-        self.functional_dependencies
-            .iter()
-            .cloned()
-            .chain(keys)
-            .collect()
+
+        let mut dependencies = self.functional_dependencies.clone();
+        dependencies.extend(keys);
+        dependencies
     }
 
     /// Returns the functional dependencies of the output of an inner join of
@@ -109,16 +94,12 @@ impl EquivalenceProperties {
     pub(super) fn inner_join_functional_dependencies(
         &self,
         right: &Self,
-    ) -> Vec<FunctionalDependency> {
-        let left_size = self.schema.fields().len();
-        let mut dependencies = self.all_functional_dependencies();
-        dependencies.extend(
-            right
-                .all_functional_dependencies()
-                .into_iter()
-                .map(|dependency| dependency.with_offset(left_size)),
-        );
-        dependencies
+    ) -> FunctionalDependencies {
+        self.all_functional_dependencies().join_owned(
+            right.all_functional_dependencies(),
+            &JoinType::Inner,
+            self.schema.fields().len(),
+        )
     }
 
     /// Returns the functional dependencies that survive `mapping`: those whose
@@ -132,15 +113,18 @@ impl EquivalenceProperties {
     pub(super) fn projected_functional_dependencies(
         &self,
         mapping: &ProjectionMapping,
-    ) -> Vec<FunctionalDependency> {
+    ) -> FunctionalDependencies {
         if self.functional_dependencies.is_empty() {
-            return vec![];
+            return FunctionalDependencies::empty();
         }
         let mut indices = self
             .functional_dependencies
             .iter()
             .flat_map(|dependency| {
-                dependency.determinant.iter().chain(&dependency.dependents)
+                dependency
+                    .source_indices
+                    .iter()
+                    .chain(&dependency.target_indices)
             })
             .copied()
             .collect::<Vec<_>>();
@@ -166,33 +150,37 @@ impl EquivalenceProperties {
             })
             .collect::<HashMap<_, _>>();
         self.functional_dependencies
-            .iter()
-            .filter_map(|dependency| {
-                let determinant = dependency
-                    .determinant
-                    .iter()
-                    .map(|idx| output_indices.get(idx).copied())
-                    .collect::<Option<Vec<_>>>()?;
-                let dependents = dependency
-                    .dependents
-                    .iter()
-                    .filter_map(|idx| output_indices.get(idx).copied())
-                    .collect::<Vec<_>>();
-                (!dependents.is_empty()).then_some(FunctionalDependency {
-                    determinant,
-                    dependents,
-                })
-            })
-            .collect()
+            .project_functional_dependencies_with_mapping(&output_indices, mapping.len())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn physical_dependency_metadata() {
+        let left = EquivalenceProperties::new(schema(&[("id", false), ("value", true)]))
+            .with_constraints(primary_key(vec![0]));
+
+        let right = EquivalenceProperties::new(schema(&[("other", false)]));
+
+        let dependencies = left.inner_join_functional_dependencies(&right);
+
+        assert_eq!(dependencies.len(), 1);
+
+        let dependency = &dependencies[0];
+
+        assert_eq!(dependency.source_indices, vec![0]);
+        assert_eq!(dependency.target_indices, vec![1]);
+        assert_eq!(dependency.mode, datafusion_common::Dependency::Multi);
+        assert_eq!(dependency.null_equality, NullEquality::NullEqualsNull);
+        assert!(dependency.nullable);
+    }
+
     use super::*;
     use crate::PhysicalSortExpr;
     use crate::equivalence::join_equivalence_properties;
     use crate::expressions::col;
+    use datafusion_common::Constraint;
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_common::{Constraints, JoinSide, JoinType, Result};
@@ -258,10 +246,7 @@ mod tests {
         // The left side only determines its own columns:
         assert_eq!(
             properties.functional_dependencies,
-            vec![FunctionalDependency {
-                determinant: vec![0],
-                dependents: vec![1, 2],
-            }]
+            FunctionalDependencies::new(vec![physical_dependency(vec![0], vec![1, 2])])
         );
 
         let items = schema(&[("i_id", false), ("i_name", true)]);
@@ -272,16 +257,10 @@ mod tests {
             EquivalenceProperties::new(sales).with_constraints(primary_key(vec![0, 1]));
         assert_eq!(
             left.inner_join_functional_dependencies(&right),
-            vec![
-                FunctionalDependency {
-                    determinant: vec![0],
-                    dependents: vec![1],
-                },
-                FunctionalDependency {
-                    determinant: vec![2, 3],
-                    dependents: vec![4],
-                },
-            ]
+            FunctionalDependencies::new(vec![
+                physical_dependency(vec![0], vec![1]),
+                physical_dependency(vec![2, 3], vec![4]),
+            ])
         );
         Ok(())
     }
@@ -352,10 +331,7 @@ mod tests {
             EquivalenceProperties::new(non_nullable).with_constraints(unique);
         assert_eq!(
             properties.all_functional_dependencies(),
-            vec![FunctionalDependency {
-                determinant: vec![0],
-                dependents: vec![1],
-            }]
+            FunctionalDependencies::new(vec![physical_dependency(vec![0], vec![1])])
         );
         Ok(())
     }
@@ -384,10 +360,7 @@ mod tests {
         let projected = properties.project(&mapping, Arc::clone(&output_schema));
         assert_eq!(
             projected.functional_dependencies,
-            vec![FunctionalDependency {
-                determinant: vec![0],
-                dependents: vec![1],
-            }]
+            FunctionalDependencies::new(vec![physical_dependency(vec![0], vec![1])])
         );
 
         // `s_item` is equal to `i_id` and takes its place:
@@ -402,10 +375,7 @@ mod tests {
         let projected = properties.project(&mapping, output_schema);
         assert_eq!(
             projected.functional_dependencies,
-            vec![FunctionalDependency {
-                determinant: vec![0],
-                dependents: vec![1],
-            }]
+            FunctionalDependencies::new(vec![physical_dependency(vec![0], vec![1])])
         );
 
         // Without `i_id` or an equal column, nothing determines `i_name`:
