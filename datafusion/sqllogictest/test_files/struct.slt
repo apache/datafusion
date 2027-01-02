@@ -1003,8 +1003,11 @@ SELECT TRY_CAST(make_array({a: 1}, {a: 2}) AS STRUCT(a INT, b INT)[]);
 ----
 [{a: 1, b: NULL}, {a: 2, b: NULL}]
 
-statement error DataFusion error: This feature is not implemented: Unsupported TRY_CAST from Struct\("c0": Int64, "c1": Utf8, "c2": Utf8\) to Struct\("a": Int32, "b": Utf8View\)
+statement error
 SELECT TRY_CAST(struct(1, 'x', 'y') AS STRUCT(a INT, b VARCHAR));
+----
+DataFusion error: This feature is not implemented: Unsupported TRY_CAST from Struct("c0": Int64, "c1": Utf8, "c2": Utf8) to Struct("a": Int32, "b": Utf8View)
+
 
 ############################
 # Implicit Coercion Tests with CREATE TABLE AS VALUES
