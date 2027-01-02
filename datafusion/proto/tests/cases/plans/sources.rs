@@ -250,9 +250,15 @@ fn roundtrip_parquet_exec_with_pruning_predicate() -> Result<()> {
     let ctx = SessionContext::new();
     let codec = DefaultPhysicalExtensionCodec {};
     let proto_converter = DefaultPhysicalProtoConverter {};
-    for metadata_size_hint in [None, Some(0), Some(8192), Some(usize::MAX)] {
+    for (metadata_size_hint, pushdown_dynamic_filters) in [
+        (None, true),
+        (Some(0), false),
+        (Some(8192), true),
+        (Some(usize::MAX), false),
+    ] {
         let mut file_source = ParquetSource::new(Arc::clone(&file_schema))
             .with_table_parquet_options(options.clone())
+            .with_pushdown_dynamic_filters(pushdown_dynamic_filters)
             .with_predicate(predicate.clone());
         if let Some(hint) = metadata_size_hint {
             file_source = file_source.with_metadata_size_hint(hint);
@@ -291,6 +297,10 @@ fn roundtrip_parquet_exec_with_pruning_predicate() -> Result<()> {
         assert_eq!(
             scan.metadata_size_hint,
             metadata_size_hint.map(|hint| hint as u64)
+        );
+        assert_eq!(
+            scan.pushdown_dynamic_filters,
+            Some(pushdown_dynamic_filters)
         );
     }
     Ok(())
