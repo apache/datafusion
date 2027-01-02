@@ -39,7 +39,7 @@ use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX}
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
     LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    TableScan, Unnest, UserDefinedLogicalNode, Values, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -253,11 +253,65 @@ impl Unparser<'_> {
         Ok(ast::Statement::Query(Box::new(query)))
     }
 
+    fn values_to_sql_expr(&self, values: &Values) -> Result<SetExpr> {
+        if values.values.is_empty() {
+            return not_impl_err!("Unparsing a Values plan with no rows");
+        }
+        let rows = values
+            .values
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|expr| self.expr_to_sql(expr))
+                    .collect::<Result<Vec<_>>>()
+                    .map(ast::Parens::with_empty_span)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SetExpr::Values(ast::Values {
+            explicit_row: self.dialect.values_explicit_row(),
+            value_keyword: false,
+            rows,
+        }))
+    }
+
+    /// Column aliases needed so a derived `(VALUES ...)` exposes the plan's
+    /// field names. A bare VALUES constructor names its columns
+    /// `column1, column2, ...` (or `column_0, column_1, ...` with an
+    /// explicit ROW constructor, as in MySQL), so aliases are needed when
+    /// the field names differ from that, or always with explicit ROW.
+    /// Returns `None` when no aliases are needed, or when the dialect does
+    /// not support column aliases in a table alias.
+    fn values_alias_columns(&self, values: &Values) -> Option<Vec<Ident>> {
+        let names_differ = values
+            .schema
+            .fields()
+            .iter()
+            .enumerate()
+            .any(|(i, field)| field.name() != &format!("column{}", i + 1));
+        if (self.dialect.values_explicit_row() || names_differ)
+            && self.dialect.supports_column_alias_in_table_alias()
+        {
+            Some(
+                values
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|field| self.new_ident_quoted_if_needs(field.name().clone()))
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn select_to_sql_expr(
         &self,
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,
     ) -> Result<SetExpr> {
+        if let LogicalPlan::Values(values) = plan {
+            return self.values_to_sql_expr(values);
+        }
         let mut select_builder = SelectBuilder::default();
         select_builder.push_from(TableWithJoinsBuilder::default());
         let mut relation_builder = RelationBuilder::default();
@@ -1666,6 +1720,16 @@ impl Unparser<'_> {
             LogicalPlan::SubqueryAlias(plan_alias) => {
                 let (plan, mut columns) =
                     subquery_alias_inner_query_and_columns(plan_alias);
+                // A Values plan directly under the alias exposes its field
+                // names only through the alias column list (see
+                // values_alias_columns); without it the alias below would
+                // replace the derived VALUES alias and lose the names.
+                if columns.is_empty()
+                    && let LogicalPlan::Values(values) = plan
+                    && let Some(values_columns) = self.values_alias_columns(values)
+                {
+                    columns = values_columns;
+                }
                 let unparsed_table_scan = self.unparse_table_scan_pushdown(
                     plan,
                     Some(plan_alias.alias.clone()),
@@ -1865,6 +1929,43 @@ impl Unparser<'_> {
                 if !relation.has_relation() {
                     relation.empty();
                 }
+                Ok(())
+            }
+            LogicalPlan::Values(values) => {
+                let alias_columns = self.values_alias_columns(values);
+                let names_differ = values
+                    .schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, field)| field.name() != &format!("column{}", i + 1));
+                if names_differ && !self.dialect.supports_column_alias_in_table_alias() {
+                    // The dialect cannot alias derived columns, so there is
+                    // no way to expose the plan's field names.
+                    return not_impl_err!(
+                        "Unparsing a Values plan with custom field names \
+                         for a dialect without column aliases in table aliases"
+                    );
+                }
+                let mut query_builder = QueryBuilder::default();
+                query_builder.body(Box::new(self.values_to_sql_expr(values)?));
+                let mut derived_builder = DerivedRelationBuilder::default();
+                derived_builder
+                    .lateral(false)
+                    .subquery(Box::new(query_builder.build()?));
+                // Some dialects require an alias on a derived table, and
+                // the alias carries the column names when the bare VALUES
+                // constructor would name them differently. An enclosing
+                // SubqueryAlias overwrites this alias with its own, carrying
+                // the same column list (see the SubqueryAlias arm).
+                if self.dialect.requires_derived_table_alias() || alias_columns.is_some()
+                {
+                    derived_builder.alias(Some(self.new_table_alias(
+                        "derived_values".to_string(),
+                        alias_columns.unwrap_or_default(),
+                    )));
+                }
+                relation.derived(derived_builder);
                 Ok(())
             }
             LogicalPlan::Extension(extension) => {

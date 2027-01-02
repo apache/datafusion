@@ -266,6 +266,11 @@ fn roundtrip_statement() -> Result<()> {
             "SELECT first_name, array_agg(DISTINCT age ORDER BY salary, id) FROM person GROUP BY first_name",
             "SELECT first_name, string_agg(CAST(age AS VARCHAR), ',' ORDER BY salary) FROM person GROUP BY first_name",
             "SELECT first_name, percentile_cont(0.5) WITHIN GROUP (ORDER BY age) FROM person GROUP BY first_name",
+            "VALUES (1, 'a'), (2, 'b')",
+            "SELECT p.k, b.k FROM (VALUES (0), (0)) AS b(k) RIGHT JOIN (VALUES (0), (NULL)) AS p(k) ON b.k = p.k",
+            "SELECT * FROM (VALUES (1), (2)) AS t(k) WHERE k > 1",
+            "SELECT k, count(*) FROM (VALUES (1), (1)) AS t(k) GROUP BY k",
+            "VALUES (1) UNION ALL VALUES (2)",
     ];
 
     // For each test sql string, we transform as follows:
@@ -566,6 +571,104 @@ fn roundtrip_statement_with_dialect_4() -> Result<(), DataFusionError> {
         unparser_dialect: UnparserMySqlDialect {},
         expected: @"SELECT `j1_id` FROM (SELECT 1 AS `j1_id`) AS `derived_projection`",
     );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_values_join_default_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT p.k, b.k FROM (VALUES (0), (0)) AS b(k) RIGHT JOIN (VALUES (0), (NULL)) AS p(k) ON b.k = p.k",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserDefaultDialect {},
+        expected: @"SELECT p.k, b.k FROM (SELECT column1 AS k FROM (VALUES (0), (0))) AS b RIGHT OUTER JOIN (SELECT column1 AS k FROM (VALUES (0), (NULL))) AS p ON (b.k = p.k)",
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_values_postgres_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT column1 FROM (VALUES (1), (2))",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "column1" FROM (VALUES (1), (2)) AS "derived_values""#,
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_values_mysql_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT column1 FROM (VALUES (1), (2))",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserMySqlDialect {},
+        expected: @"SELECT `column1` FROM (VALUES ROW(1), ROW(2)) AS `derived_values` (`column1`)",
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_values_join_sqlite_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT p.k, b.k FROM (VALUES (0), (0)) AS b(k) RIGHT JOIN (VALUES (0), (NULL)) AS p(k) ON b.k = p.k",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: SqliteDialect {},
+        expected: @"SELECT `p`.`k`, `b`.`k` FROM (SELECT `column1` AS `k` FROM (VALUES (0), (0))) AS `b` RIGHT OUTER JOIN (SELECT `column1` AS `k` FROM (VALUES (0), (NULL))) AS `p` ON (`b`.`k` = `p`.`k`)",
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_values_aliased_mysql_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT * FROM (VALUES (1), (2)) AS t",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserMySqlDialect {},
+        expected: @"SELECT `t`.`column1` FROM (VALUES ROW(1), ROW(2)) AS `t` (`column1`)",
+    );
+    Ok(())
+}
+
+#[test]
+fn roundtrip_values_aliased_postgres_dialect() -> Result<(), DataFusionError> {
+    roundtrip_statement_with_dialect_helper!(
+        sql: "SELECT * FROM (VALUES (1), (2)) AS t",
+        parser_dialect: GenericDialect {},
+        unparser_dialect: UnparserPostgreSqlDialect {},
+        expected: @r#"SELECT "t"."column1" FROM (VALUES (1), (2)) AS "t""#,
+    );
+    Ok(())
+}
+
+#[test]
+fn unparse_values_with_custom_field_names() -> Result<()> {
+    let schema = DFSchemaRef::new(DFSchema::from_unqualified_fields(
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, false),
+        ]
+        .into(),
+        std::collections::HashMap::new(),
+    )?);
+    // Hand-built Values plans (e.g. from Substrait) can carry field names
+    // other than column1, column2, ...
+    let values = LogicalPlan::Values(datafusion_expr::logical_plan::Values {
+        schema,
+        values: vec![vec![lit(1_i64), lit("x")], vec![lit(2_i64), lit("y")]],
+    });
+    let plan = LogicalPlanBuilder::from(values)
+        .project(vec![col("a"), col("b")])?
+        .build()?;
+
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_snapshot!(sql, @"SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS derived_values (a, b)");
+
+    // SQLite cannot alias derived columns, so custom field names cannot be
+    // exposed and unparsing fails cleanly instead of emitting invalid SQL.
+    let err = Unparser::new(&SqliteDialect {})
+        .plan_to_sql(&plan)
+        .unwrap_err();
+    assert_snapshot!(err.to_string(), @"This feature is not implemented: Unparsing a Values plan with custom field names for a dialect without column aliases in table aliases");
     Ok(())
 }
 
