@@ -19,9 +19,9 @@ use arrow::datatypes::{
     DECIMAL32_MAX_PRECISION, DECIMAL32_MAX_SCALE, DECIMAL64_MAX_PRECISION,
     DECIMAL64_MAX_SCALE, DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE,
     DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE, DataType, Field, FieldRef, Fields,
-    TimeUnit,
+    Metadata, TimeUnit,
 };
-use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::{
     Diagnostic, Result, Span, Spans, exec_datafusion_err, internal_datafusion_err,
@@ -1092,6 +1092,51 @@ fn merge_struct_fields(
         .collect()
 }
 
+fn nested_extensions_match(input: &DataType, target: &DataType) -> bool {
+    let matches = |source: &Field, merged: &Field| {
+        source.extension_type_name() == merged.extension_type_name()
+            && source.extension_type_metadata() == merged.extension_type_metadata()
+            && nested_extensions_match(source.data_type(), merged.data_type())
+    };
+    match (input, target) {
+        (DataType::Struct(input), DataType::Struct(target)) => input
+            .iter()
+            .zip(target)
+            .all(|(source, merged)| matches(source, merged)),
+        (DataType::List(source), DataType::List(merged))
+        | (DataType::LargeList(source), DataType::LargeList(merged))
+        | (DataType::FixedSizeList(source, _), DataType::FixedSizeList(merged, _))
+        | (DataType::Map(source, _), DataType::Map(merged, _)) => matches(source, merged),
+        _ => true,
+    }
+}
+
+/// Merge metadata from untyped NULL fields, with earlier fields taking
+/// precedence. The extension name and its metadata are taken together from the
+/// first field that declares an extension type.
+fn null_fields_metadata(fields: &[&Field]) -> Metadata {
+    let mut merged = Metadata::new();
+    if let Some(field) = fields
+        .iter()
+        .find(|field| field.metadata().contains_key(EXTENSION_TYPE_NAME_KEY))
+    {
+        for key in [EXTENSION_TYPE_NAME_KEY, EXTENSION_TYPE_METADATA_KEY] {
+            if let Some(value) = field.metadata().get(key) {
+                merged.insert(key, value.clone());
+            }
+        }
+    }
+    for (key, value) in fields.iter().flat_map(|field| field.metadata()) {
+        if key != EXTENSION_TYPE_NAME_KEY
+            && key != EXTENSION_TYPE_METADATA_KEY
+            && !merged.contains_key(key)
+        {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
 fn merge_coerced_field(
     inputs: &[&Field],
     target: &Field,
@@ -1111,7 +1156,10 @@ fn merge_coerced_field(
         .iter()
         .filter(|field| !field.data_type().is_null())
         .map(|field| {
-            if same_storage_type(field.data_type(), &data_type) {
+            if same_storage_type(field.data_type(), &data_type)
+                && (field.extension_type_name().is_none()
+                    || nested_extensions_match(field.data_type(), &data_type))
+            {
                 Cow::Borrowed(*field)
             } else {
                 // Storage promotion invalidates the extension type;
@@ -1123,7 +1171,11 @@ fn merge_coerced_field(
             }
         })
         .collect::<Vec<_>>();
-    let metadata = coerced_fields_metadata(coerced.iter().map(|field| field.as_ref()))?;
+    let metadata = if coerced.is_empty() && data_type.is_null() {
+        null_fields_metadata(inputs)
+    } else {
+        coerced_fields_metadata(coerced.iter().map(|field| field.as_ref()))?.into_inner()
+    };
     let nullable = if inputs.is_empty() {
         target.is_nullable()
     } else {
@@ -1140,7 +1192,7 @@ fn merge_coerced_field(
             .clone()
             .with_data_type(data_type)
             .with_nullable(nullable)
-            .with_metadata(metadata.into_inner()),
+            .with_metadata(metadata),
     ))
 }
 

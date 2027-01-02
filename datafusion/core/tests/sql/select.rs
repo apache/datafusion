@@ -872,14 +872,14 @@ async fn test_coalesce_struct_field_metadata() -> Result<()> {
         ]))],
         Some(NullBuffer::from(vec![false, true, true, false])),
     ));
+    let null_child_metadata = Metadata::new()
+        .with("ARROW:extension:name", "example.null")
+        .with("origin", "null_child")
+        .with("null_only", "1");
     let null_child: ArrayRef = Arc::new(StructArray::new(
         vec![
-            Field::new("v", DataType::Null, true).with_metadata(
-                Metadata::new()
-                    .with("ARROW:extension:name", "example.null")
-                    .with("origin", "ignored")
-                    .with("null_only", "ignored"),
-            ),
+            Field::new("v", DataType::Null, true)
+                .with_metadata(null_child_metadata.clone()),
         ]
         .into(),
         vec![Arc::new(NullArray::new(4))],
@@ -988,6 +988,22 @@ async fn test_coalesce_struct_field_metadata() -> Result<()> {
                 .into(),
                 vec![Arc::new(Int32Array::from(vec![Some(1), None, None, None]))],
                 Some(NullBuffer::from(vec![true, false, true, false])),
+            ),
+        ),
+        (
+            [
+                "SELECT coalesce(NULL, null_child, null_child) FROM t",
+                "SELECT coalesce(volatile_null_child(null_child), null_child) FROM t",
+            ],
+            true,
+            StructArray::new(
+                vec![
+                    Field::new("v", DataType::Null, true)
+                        .with_metadata(null_child_metadata),
+                ]
+                .into(),
+                vec![Arc::new(NullArray::new(4))],
+                Some(NullBuffer::from(vec![false, false, true, false])),
             ),
         ),
     ];
@@ -1195,6 +1211,43 @@ async fn test_reordered_struct_coercion_field_metadata() -> Result<()> {
         expected_array_values.data_type()
     );
     assert_eq!(list.values().as_ref(), &expected_array_values);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_make_array_merges_null_leaf_metadata_with_parent_extension() -> Result<()> {
+    use arrow::array::{NullArray, StructArray};
+
+    let ctx = SessionContext::new();
+    let parent_extension = Metadata::new()
+        .with("ARROW:extension:name", "example.parent")
+        .with("ARROW:extension:metadata", "{}");
+    let field_id = Metadata::new().with("field_id", "17");
+    let make_struct = |parent_metadata: Metadata, leaf_metadata: Metadata| -> ArrayRef {
+        let leaf = Field::new("leaf", DataType::Null, true).with_metadata(leaf_metadata);
+        let inner =
+            StructArray::new(vec![leaf].into(), vec![Arc::new(NullArray::new(1))], None);
+        let parent = Field::new("parent", inner.data_type().clone(), false)
+            .with_metadata(parent_metadata);
+        Arc::new(StructArray::new(
+            vec![parent].into(),
+            vec![Arc::new(inner)],
+            None,
+        ))
+    };
+    let s1 = make_struct(parent_extension.clone(), Metadata::new());
+    let s2 = make_struct(Metadata::new(), field_id.clone());
+    ctx.register_batch("t", RecordBatch::try_from_iter([("s1", s1), ("s2", s2)])?)?;
+
+    let expected = make_struct(parent_extension, field_id);
+    let df = ctx.sql("SELECT make_array(s1, s2) FROM t").await?;
+    assert_eq!(
+        df.schema().field(0).data_type(),
+        &DataType::new_list(expected.data_type().clone(), true)
+    );
+    let batches = df.collect().await?;
+    let list = batches[0].column(0).as_list::<i32>();
+    assert_eq!(list.values().data_type(), expected.data_type());
     Ok(())
 }
 
