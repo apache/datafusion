@@ -46,6 +46,7 @@ use std::task::{Context, Poll, ready};
 
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::sorts::sort::sort_batch;
+use crate::spill::spill_manager::GetSlicedSize;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::EmptyRecordBatchStream;
 use crate::{
@@ -60,9 +61,11 @@ use arrow::compute::{
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow_ord::ord::make_comparator;
-use datafusion_common::Result;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+use datafusion_common::{DataFusionError, Result};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{RecordBatchStream, TaskContext};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
@@ -448,6 +451,9 @@ impl ExecutionPlan for PartialSortExec {
         // Otherwise, we should use SortExec.
         debug_assert!(self.common_prefix_length > 0);
 
+        let reservation = MemoryConsumer::new(format!("PartialSortStream[{partition}]"))
+            .register(context.memory_pool());
+
         Ok(Box::pin(PartialSortStream {
             input,
             expr: self.expr.clone(),
@@ -456,6 +462,8 @@ impl ExecutionPlan for PartialSortExec {
                 self.expr.iter().skip(self.common_prefix_length).cloned(),
             ),
             pending_prefix_batches: vec![],
+            pending_memory_counter: RecordBatchMemoryCounter::new(),
+            reservation,
             fetch: self.fetch,
             is_closed: false,
             baseline_metrics: BaselineMetrics::new(&self.metrics_set, partition),
@@ -491,6 +499,10 @@ struct PartialSortStream {
     suffix_ordering: Option<LexOrdering>,
     /// Fragments of the trailing prefix group that is not ready for sort
     pending_prefix_batches: Vec<RecordBatch>,
+    /// Tracks unique Arrow buffers retained by `pending_prefix_batches`
+    pending_memory_counter: RecordBatchMemoryCounter,
+    /// Memory reservation for buffered prefix batches and transient sort work
+    reservation: MemoryReservation,
     /// Fetch top N results
     fetch: Option<usize>,
     /// Whether the stream has finished returning all of its data or not
@@ -627,9 +639,12 @@ impl CompletedPrefixes {
         prefix_range: Range<usize>,
         sort_columns_by_batch: &[Vec<SortColumn>],
         suffix_ordering: &LexOrdering,
+        scratch_reservation: &MemoryReservation,
+        index_bytes: usize,
     ) -> Result<Vec<SortColumn>> {
         let fragments = self.fragments(prefix_range).collect::<Vec<_>>();
-        suffix_ordering
+        let mut concat_bytes = 0usize;
+        let column_slices = suffix_ordering
             .iter()
             .enumerate()
             .map(|(sort_index, expr)| {
@@ -645,6 +660,23 @@ impl CompletedPrefixes {
                         }
                     })
                     .collect::<Vec<_>>();
+                if values.len() > 1 {
+                    for value in &values {
+                        concat_bytes = concat_bytes
+                            .saturating_add(value.to_data().get_slice_memory_size()?);
+                    }
+                }
+                Ok((values, expr.options))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        if concat_bytes > 0 {
+            scratch_reservation.try_resize(index_bytes.saturating_add(concat_bytes))?;
+        }
+
+        column_slices
+            .into_iter()
+            .map(|(values, options)| {
                 let values = if values.len() == 1 {
                     Arc::clone(&values[0])
                 } else {
@@ -656,7 +688,7 @@ impl CompletedPrefixes {
                 };
                 Ok(SortColumn {
                     values,
-                    options: Some(expr.options),
+                    options: Some(options),
                 })
             })
             .collect()
@@ -671,6 +703,9 @@ impl Stream for PartialSortStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let poll = self.poll_next_inner(cx);
+        if matches!(poll, Poll::Ready(Some(Err(_)) | None)) {
+            self.close();
+        }
         self.baseline_metrics.record_poll(poll)
     }
 
@@ -687,6 +722,64 @@ impl RecordBatchStream for PartialSortStream {
 }
 
 impl PartialSortStream {
+    fn close(&mut self) {
+        self.pending_prefix_batches.clear();
+        self.pending_memory_counter = RecordBatchMemoryCounter::new();
+        self.reservation.free();
+        if !self.is_closed {
+            self.is_closed = true;
+            let input_schema = self.input.schema();
+            self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+        }
+    }
+
+    fn reserve_incoming_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        let additional = self.pending_memory_counter.count_batch(batch);
+        self.reservation.try_grow(additional)
+    }
+
+    fn compute_pending_memory(&self) -> (RecordBatchMemoryCounter, usize) {
+        let mut counter = RecordBatchMemoryCounter::new();
+        let bytes = self
+            .pending_prefix_batches
+            .iter()
+            .map(|batch| counter.count_batch(batch))
+            .sum::<usize>();
+        (counter, bytes)
+    }
+
+    fn update_pending_reservation(&mut self) {
+        let (counter, bytes) = self.compute_pending_memory();
+        self.pending_memory_counter = counter;
+        let reserved = self.reservation.size();
+        debug_assert!(bytes <= reserved);
+        self.reservation.shrink(reserved - bytes);
+    }
+
+    fn batches_sliced_size(batches: &[RecordBatch]) -> Result<usize> {
+        batches.iter().try_fold(0usize, |acc, batch| {
+            Ok::<_, DataFusionError>(acc.saturating_add(batch.get_sliced_size()?))
+        })
+    }
+
+    fn prefix_sliced_size(batches: &[RecordBatch], mut rows: usize) -> Result<usize> {
+        let mut total = 0usize;
+        for batch in batches {
+            if rows == 0 {
+                break;
+            }
+            let take = rows.min(batch.num_rows());
+            let bytes = if take == batch.num_rows() {
+                batch.get_sliced_size()?
+            } else {
+                batch.slice(0, take).get_sliced_size()?
+            };
+            total = total.saturating_add(bytes);
+            rows -= take;
+        }
+        Ok(total)
+    }
+
     fn poll_next_inner(
         self: &mut Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -697,10 +790,7 @@ impl PartialSortStream {
         loop {
             // Check if we've already reached the fetch limit
             if self.fetch == Some(0) {
-                self.is_closed = true;
-                // Release the input pipeline's resources.
-                let input_schema = self.input.schema();
-                self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+                self.close();
                 return Poll::Ready(None);
             }
 
@@ -709,6 +799,8 @@ impl PartialSortStream {
                     if batch.num_rows() == 0 {
                         continue;
                     }
+
+                    self.reserve_incoming_batch(&batch)?;
 
                     let prefix_ranges = self.get_prefix_ranges(&batch)?;
                     let boundary_changed = self
@@ -798,27 +890,50 @@ impl PartialSortStream {
         let result = if completed.num_prefixes() == 1 {
             self.sort_single_prefix(completed.into_batches())?
         } else {
-            self.sort_multiple_prefixes(&completed)?
+            let result = self.sort_multiple_prefixes(&completed)?;
+            drop(completed);
+            result
         };
 
         if let Some(remaining_fetch) = self.fetch {
             self.fetch = Some(remaining_fetch - result.num_rows());
         }
+        if self.fetch == Some(0) {
+            self.close();
+        } else {
+            self.update_pending_reservation();
+        }
         Ok(result)
     }
 
     fn sort_single_prefix(
-        &self,
+        &mut self,
         completed_batches: Vec<RecordBatch>,
     ) -> Result<RecordBatch> {
+        let work_reservation = self.reservation.new_empty();
+
         // A single prefix may span batches, so concatenate it at most once.
         let batch = if completed_batches.len() == 1 {
             completed_batches.into_iter().next().unwrap()
         } else {
-            concat_batches(&self.schema(), &completed_batches)?
+            let concat_bytes = Self::batches_sliced_size(&completed_batches)?;
+            self.reservation.try_grow(concat_bytes)?;
+            let batch = concat_batches(&self.schema(), &completed_batches)?;
+            drop(completed_batches);
+
+            let (mut counter, new_pending_bytes) = self.compute_pending_memory();
+            let total_bytes =
+                new_pending_bytes.saturating_add(counter.count_batch(&batch));
+            self.reservation.try_resize(total_bytes)?;
+            batch
         };
 
         if let Some(suffix_ordering) = &self.suffix_ordering {
+            // Follow `SortExec` baseline (`sliced_size`) plus sort index buffer.
+            let sort_work_bytes = batch
+                .get_sliced_size()?
+                .saturating_add(batch.num_rows().saturating_mul(size_of::<u32>()));
+            work_reservation.try_grow(sort_work_bytes)?;
             sort_batch(&batch, suffix_ordering, self.fetch)
         } else {
             let row_count = self
@@ -833,56 +948,83 @@ impl PartialSortStream {
         &self,
         completed: &CompletedPrefixes,
     ) -> Result<RecordBatch> {
-        // Evaluate suffix expressions once per source batch, then sort each
-        // prefix independently and materialize the result with one interleave.
-        let sort_columns_by_batch = completed
-            .batches
-            .iter()
-            .map(|batch| {
-                self.suffix_ordering
-                    .iter()
-                    .flat_map(|exprs| exprs.iter())
-                    .map(|expr| expr.evaluate_to_sort_column(batch))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let work_reservation = self.reservation.new_empty();
         let mut remaining_fetch = self.fetch.unwrap_or(usize::MAX);
         let total_rows = completed.batch_ends.last().copied().unwrap_or(0);
-        let mut interleave_indices = Vec::with_capacity(remaining_fetch.min(total_rows));
-        let mut sorted_indices: Vec<usize> = Vec::new();
+        let output_rows = remaining_fetch.min(total_rows);
+        work_reservation
+            .try_grow(output_rows.saturating_mul(size_of::<(usize, usize)>()))?;
 
-        for prefix_range in completed.prefix_ranges() {
-            if remaining_fetch == 0 {
-                break;
+        // Evaluate suffix expressions once per source batch, reserving newly
+        // allocated buffers incrementally before evaluating the next column.
+        let sort_columns_reservation = self.reservation.new_empty();
+        let sort_columns_by_batch = if let Some(suffix_ordering) = &self.suffix_ordering {
+            let (mut counter, _) = self.compute_pending_memory();
+            for batch in &completed.batches {
+                counter.count_batch(batch);
             }
-
-            let row_count = prefix_range.len();
-            let prefix_fetch = remaining_fetch.min(row_count);
-            sorted_indices.clear();
-            if let Some(suffix_ordering) = &self.suffix_ordering {
-                let sort_columns = completed.gather_sort_columns(
-                    prefix_range.clone(),
-                    &sort_columns_by_batch,
-                    suffix_ordering,
-                )?;
-                let fetch = (prefix_fetch < row_count).then_some(prefix_fetch);
-                sorted_indices.extend(
-                    lexsort_to_indices(&sort_columns, fetch)?
-                        .values()
+            completed
+                .batches
+                .iter()
+                .map(|batch| {
+                    suffix_ordering
                         .iter()
-                        .map(|idx| *idx as usize),
-                );
-            } else {
-                sorted_indices.extend(0..prefix_fetch);
-            }
+                        .map(|expr| {
+                            let col = expr.evaluate_to_sort_column(batch)?;
+                            let delta = counter.count_array(col.values.as_ref());
+                            sort_columns_reservation.try_grow(delta)?;
+                            Ok(col)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
 
-            interleave_indices.extend(
-                sorted_indices
-                    .iter()
-                    .map(|&index| completed.source_row(prefix_range.start + index)),
-            );
-            remaining_fetch -= prefix_fetch;
+        let mut interleave_indices = Vec::with_capacity(output_rows);
+        let mut processed_rows = 0usize;
+        {
+            let sort_scratch = self.reservation.new_empty();
+            for prefix_range in completed.prefix_ranges() {
+                if remaining_fetch == 0 {
+                    break;
+                }
+
+                let row_count = prefix_range.len();
+                let prefix_fetch = remaining_fetch.min(row_count);
+                if let Some(suffix_ordering) = &self.suffix_ordering {
+                    let index_bytes = row_count.saturating_mul(size_of::<u32>());
+                    sort_scratch.try_resize(index_bytes)?;
+                    let sort_columns = completed.gather_sort_columns(
+                        prefix_range.clone(),
+                        &sort_columns_by_batch,
+                        suffix_ordering,
+                        &sort_scratch,
+                        index_bytes,
+                    )?;
+                    let fetch = (prefix_fetch < row_count).then_some(prefix_fetch);
+                    interleave_indices.extend(
+                        lexsort_to_indices(&sort_columns, fetch)?
+                            .values()
+                            .iter()
+                            .map(|&idx| {
+                                completed.source_row(prefix_range.start + idx as usize)
+                            }),
+                    );
+                    processed_rows = prefix_range.end;
+                } else {
+                    interleave_indices.extend(
+                        (0..prefix_fetch)
+                            .map(|idx| completed.source_row(prefix_range.start + idx)),
+                    );
+                    processed_rows = prefix_range.start + prefix_fetch;
+                }
+                remaining_fetch -= prefix_fetch;
+            }
         }
+        drop(sort_columns_by_batch);
+        drop(sort_columns_reservation);
 
         if completed.batches[0].num_columns() == 0 {
             let options =
@@ -893,6 +1035,12 @@ impl PartialSortStream {
                 &options,
             )?)
         } else {
+            let output_bytes = if processed_rows < total_rows {
+                Self::prefix_sliced_size(&completed.batches, processed_rows)?
+            } else {
+                Self::batches_sliced_size(&completed.batches)?
+            };
+            work_reservation.try_grow(output_bytes)?;
             let completed_batches = completed.batches.iter().collect::<Vec<_>>();
             Ok(interleave_record_batch(
                 &completed_batches,
@@ -1733,6 +1881,605 @@ mod tests {
         }
 
         assert_eq!(task_ctx.runtime_env().memory_pool.reserved(), 0,);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum PoolKind {
+        Greedy,
+        Fair,
+    }
+
+    const POOL_KINDS: [PoolKind; 2] = [PoolKind::Greedy, PoolKind::Fair];
+
+    fn make_limited_ctx(
+        kind: PoolKind,
+        limit: usize,
+    ) -> Result<(
+        Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
+        Arc<TaskContext>,
+    )> {
+        use datafusion_execution::memory_pool::{
+            FairSpillPool, GreedyMemoryPool, MemoryPool,
+        };
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        let pool: Arc<dyn MemoryPool> = match kind {
+            PoolKind::Greedy => Arc::new(GreedyMemoryPool::new(limit)),
+            PoolKind::Fair => Arc::new(FairSpillPool::new(limit)),
+        };
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+        Ok((pool, Arc::new(TaskContext::default().with_runtime(runtime))))
+    }
+
+    fn abc_ordering(schema: &SchemaRef) -> Result<LexOrdering> {
+        Ok([
+            PhysicalSortExpr::new_default(col("a", schema)?),
+            PhysicalSortExpr::new_default(col("b", schema)?),
+            PhysicalSortExpr::new_default(col("c", schema)?),
+        ]
+        .into())
+    }
+
+    struct CountingStream {
+        schema: SchemaRef,
+        items: std::collections::VecDeque<Result<RecordBatch>>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Stream for CountingStream {
+        type Item = Result<RecordBatch>;
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Poll::Ready(self.items.pop_front())
+        }
+    }
+
+    impl RecordBatchStream for CountingStream {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+    }
+
+    fn make_counting_stream(
+        schema: SchemaRef,
+        items: Vec<Result<RecordBatch>>,
+        ordering: LexOrdering,
+        common_prefix_length: usize,
+        fetch: Option<usize>,
+        ctx: &Arc<TaskContext>,
+    ) -> (
+        SendableRecordBatchStream,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let input: SendableRecordBatchStream = Box::pin(CountingStream {
+            schema,
+            items: items.into(),
+            polls: Arc::clone(&polls),
+        });
+        let reservation =
+            MemoryConsumer::new("PartialSortStream[0]").register(ctx.memory_pool());
+        let stream: SendableRecordBatchStream = Box::pin(PartialSortStream {
+            input,
+            expr: ordering.clone(),
+            common_prefix_length,
+            suffix_ordering: LexOrdering::new(
+                ordering.iter().skip(common_prefix_length).cloned(),
+            ),
+            pending_prefix_batches: vec![],
+            pending_memory_counter: RecordBatchMemoryCounter::new(),
+            reservation,
+            fetch,
+            is_closed: false,
+            baseline_metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+        });
+        (stream, polls)
+    }
+
+    #[tokio::test]
+    async fn test_partial_sort_memory_pool_accounting_and_zero_copy() -> Result<()> {
+        use datafusion_common::utils::memory::get_record_batch_memory_size;
+
+        for kind in POOL_KINDS {
+            // Multi-prefix accounting + exact output parity with SortExec
+            let (pool, ctx) = make_limited_ctx(kind, 1024 * 1024)?;
+            let mem_exec = prepare_partitioned_input();
+            let schema = mem_exec.schema();
+            let ordering = abc_ordering(&schema)?;
+            let ps = Arc::new(PartialSortExec::new(
+                ordering.clone(),
+                Arc::clone(&mem_exec),
+                1,
+            ));
+            let mut stream = ps.execute(0, Arc::clone(&ctx))?;
+            let mut results = Vec::new();
+            let mut saw_nonzero = false;
+            while let Some(b) = stream.next().await {
+                results.push(b?);
+                saw_nonzero |= pool.reserved() > 0;
+            }
+            assert!(saw_nonzero);
+            assert_eq!(pool.reserved(), 0);
+            let expected = collect(
+                Arc::new(SortExec::new(ordering, mem_exec)),
+                Arc::new(TaskContext::default()),
+            )
+            .await?;
+            assert_eq!(expected[0], concat_batches(&schema, &results)?);
+
+            // True zero-copy single-prefix output (no suffix) with shared trailing buffer
+            let mut a = vec![1i32; 1024];
+            a.push(2);
+            let b = (0..1025i32).collect::<Vec<_>>();
+            let c = (0..1025i32).collect::<Vec<_>>();
+            let batch = test::build_table_i32(("a", &a), ("b", &b), ("c", &c));
+            let input_ptr = batch.column(1).to_data().buffers()[0].as_ptr();
+            let batch_mem = get_record_batch_memory_size(&batch);
+            let (zc_pool, zc_ctx) = make_limited_ctx(kind, batch_mem)?;
+            let prefix_only: LexOrdering =
+                [PhysicalSortExpr::new_default(col("a", &batch.schema())?)].into();
+            let (mut zc_stream, _) = make_counting_stream(
+                batch.schema(),
+                vec![Ok(batch)],
+                prefix_only,
+                1,
+                None,
+                &zc_ctx,
+            );
+
+            let first_out = zc_stream.next().await.unwrap()?;
+            assert_eq!(first_out.num_rows(), 1024);
+            assert_eq!(
+                first_out.column(1).to_data().buffers()[0].as_ptr(),
+                input_ptr
+            );
+            // Trailing 1-row slice still retains the single backing buffer.
+            assert_eq!(zc_pool.reserved(), batch_mem);
+            let tail_out = zc_stream.next().await.unwrap()?;
+            assert_eq!(tail_out.num_rows(), 1);
+            assert!(zc_stream.next().await.is_none());
+            assert_eq!(zc_pool.reserved(), 0);
+            // Output held by caller remains readable after stream frees reservation.
+            assert_eq!(first_out.num_rows(), 1024);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_sort_error_closes_stream_and_stops_polling() -> Result<()> {
+        use datafusion_common::utils::memory::get_record_batch_memory_size;
+        use std::sync::atomic::Ordering;
+
+        let make_batch = |a_val: i32, rev: bool| {
+            let b: Vec<i32> = if rev {
+                (0..1024).rev().collect()
+            } else {
+                (0..1024).collect()
+            };
+            test::build_table_i32(
+                ("a", &vec![a_val; 1024]),
+                ("b", &b),
+                ("c", &(0..1024).collect()),
+            )
+        };
+        let sample = make_batch(1, false);
+        let schema = sample.schema();
+        let b_mem = get_record_batch_memory_size(&sample);
+        let b_sliced = sample.get_sliced_size()?;
+        let a_only: LexOrdering =
+            [PhysicalSortExpr::new_default(col("a", &schema)?)].into();
+        let abc = abc_ordering(&schema)?;
+
+        // Computed suffix expression (`b + 1`) forces new allocation in sort_columns_by_batch.
+        let computed_suffix: LexOrdering = [
+            PhysicalSortExpr::new_default(col("a", &schema)?),
+            PhysicalSortExpr::new_default(Arc::new(crate::expressions::BinaryExpr::new(
+                col("b", &schema)?,
+                datafusion_expr::Operator::Plus,
+                Arc::new(crate::expressions::Literal::new(
+                    datafusion_common::ScalarValue::Int32(Some(1)),
+                )),
+            ))),
+        ]
+        .into();
+        let mut multi_keys = vec![1i32; 512];
+        multi_keys.extend(std::iter::repeat_n(2i32, 512));
+        multi_keys.push(3i32);
+        let multi_batch = test::build_table_i32(
+            ("a", &multi_keys),
+            ("b", &(0..1025).rev().collect()),
+            ("c", &(0..1025).collect()),
+        );
+        let multi_mem = get_record_batch_memory_size(&multi_batch);
+        let indices_bytes = 1024 * size_of::<(usize, usize)>();
+
+        // Cross-batch suffix concat exact boundary (directly isolates gather_sort_columns).
+        let cross_b1 = make_batch(1, true).slice(0, 512);
+        let mut cross_keys = vec![1i32; 512];
+        cross_keys.extend(std::iter::repeat_n(2i32, 512));
+        let cross_b2 = test::build_table_i32(
+            ("a", &cross_keys),
+            ("b", &(0..1024).rev().collect()),
+            ("c", &(0..1024).collect()),
+        );
+        let suffix_ordering = LexOrdering::new(abc.iter().skip(1).cloned()).unwrap();
+        let completed_cross = CompletedPrefixes::new(
+            vec![cross_b1.clone(), cross_b2.clone()],
+            vec![1024, 1536],
+        );
+        let sort_cols_cross = completed_cross
+            .batches
+            .iter()
+            .map(|batch| {
+                suffix_ordering
+                    .iter()
+                    .map(|expr| expr.evaluate_to_sort_column(batch))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let index_bytes = 1024 * size_of::<u32>();
+        let concat_bytes = 2 * 1024 * size_of::<i32>();
+
+        // Multi-batch computed suffix fail-fast: budget fits batch 1's `b + 1` (2048 B)
+        // but not batch 2's completed slice `b + 1` (2048 B).
+        let cb1 = make_batch(1, true).slice(0, 512);
+        let mut cb2_keys = vec![1i32; 256];
+        cb2_keys.extend(std::iter::repeat_n(2i32, 256));
+        cb2_keys.push(3i32);
+        let cb2 = test::build_table_i32(
+            ("a", &cb2_keys),
+            ("b", &(0..513).rev().collect()),
+            ("c", &(0..513).collect()),
+        );
+        let cb_mem =
+            get_record_batch_memory_size(&cb1) + get_record_batch_memory_size(&cb2);
+        let cb_indices_bytes = 1024 * size_of::<(usize, usize)>();
+
+        struct ErrorCase<'a> {
+            name: &'a str,
+            limit: usize,
+            items: Vec<Result<RecordBatch>>,
+            ordering: LexOrdering,
+            expect_oom: bool,
+        }
+
+        for kind in POOL_KINDS {
+            let cases = [
+                ErrorCase {
+                    name: "upstream_err",
+                    limit: b_mem * 4,
+                    items: vec![
+                        Ok(make_batch(1, false)),
+                        Err(DataFusionError::Execution("upstream boom".to_string())),
+                        Ok(make_batch(2, false)),
+                    ],
+                    ordering: abc.clone(),
+                    expect_oom: false,
+                },
+                ErrorCase {
+                    name: "input_buffer_oom",
+                    limit: b_mem + b_mem / 2,
+                    items: vec![
+                        Ok(make_batch(1, false)),
+                        Ok(make_batch(1, false)),
+                        Ok(make_batch(2, false)),
+                    ],
+                    ordering: abc.clone(),
+                    expect_oom: true,
+                },
+                ErrorCase {
+                    name: "concat_oom",
+                    limit: b_mem * 3 + b_sliced,
+                    items: vec![
+                        Ok(make_batch(1, false)),
+                        Ok(make_batch(1, false)),
+                        Ok(make_batch(2, false)),
+                        Ok(make_batch(3, false)),
+                    ],
+                    ordering: a_only.clone(),
+                    expect_oom: true,
+                },
+                ErrorCase {
+                    name: "sort_oom",
+                    limit: b_mem + b_sliced / 2,
+                    items: vec![Ok(make_batch(1, true))],
+                    ordering: abc.clone(),
+                    expect_oom: true,
+                },
+                ErrorCase {
+                    name: "computed_suffix_sort_cols_oom",
+                    limit: multi_mem + indices_bytes + 512,
+                    items: vec![Ok(multi_batch.clone())],
+                    ordering: computed_suffix.clone(),
+                    expect_oom: true,
+                },
+                ErrorCase {
+                    name: "computed_suffix_multibatch_fail_fast_oom",
+                    limit: cb_mem + cb_indices_bytes + 512 * size_of::<i32>() + 1024,
+                    items: vec![Ok(cb1.clone()), Ok(cb2.clone())],
+                    ordering: computed_suffix.clone(),
+                    expect_oom: true,
+                },
+            ];
+
+            for case in cases {
+                let (pool, ctx) = make_limited_ctx(kind, case.limit)?;
+                let (mut stream, polls) = make_counting_stream(
+                    Arc::clone(&schema),
+                    case.items,
+                    case.ordering,
+                    1,
+                    None,
+                    &ctx,
+                );
+                let err = stream.next().await.unwrap().unwrap_err();
+                if case.expect_oom {
+                    assert!(
+                        matches!(err, DataFusionError::ResourcesExhausted(_)),
+                        "{}: expected ResourcesExhausted, got {err:?}",
+                        case.name
+                    );
+                }
+                let polled = polls.load(Ordering::SeqCst);
+                assert_eq!(pool.reserved(), 0, "{}: leaked memory", case.name);
+                assert!(stream.next().await.is_none(), "{}: not closed", case.name);
+                assert!(
+                    stream.next().await.is_none(),
+                    "{}: not idempotent",
+                    case.name
+                );
+                assert_eq!(
+                    polls.load(Ordering::SeqCst),
+                    polled,
+                    "{}: kept polling upstream after error",
+                    case.name
+                );
+            }
+
+            // Direct gather_sort_columns reservation boundary: fails at -1, succeeds at exact.
+            let (p_fail, _) = make_limited_ctx(kind, index_bytes + concat_bytes - 1)?;
+            let r_fail = MemoryConsumer::new("PartialSortStream[0]").register(&p_fail);
+            r_fail.try_resize(index_bytes)?;
+            assert!(matches!(
+                completed_cross
+                    .gather_sort_columns(
+                        0..1024,
+                        &sort_cols_cross,
+                        &suffix_ordering,
+                        &r_fail,
+                        index_bytes,
+                    )
+                    .unwrap_err(),
+                DataFusionError::ResourcesExhausted(_)
+            ));
+            drop(r_fail);
+            assert_eq!(p_fail.reserved(), 0);
+
+            let (p_ok, _) = make_limited_ctx(kind, index_bytes + concat_bytes)?;
+            let r_ok = MemoryConsumer::new("PartialSortStream[0]").register(&p_ok);
+            r_ok.try_resize(index_bytes)?;
+            let gathered = completed_cross.gather_sort_columns(
+                0..1024,
+                &sort_cols_cross,
+                &suffix_ordering,
+                &r_ok,
+                index_bytes,
+            )?;
+            assert_eq!(gathered.len(), 2);
+            assert_eq!(p_ok.reserved(), index_bytes + concat_bytes);
+            drop(r_ok);
+            assert_eq!(p_ok.reserved(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_sort_interleave_output_exact_boundary() -> Result<()> {
+        use arrow::array::{FixedSizeBinaryArray, Int32Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_common::utils::memory::get_record_batch_memory_size;
+
+        let mut keys = Vec::with_capacity(1025);
+        keys.extend(std::iter::repeat_n(0i32, 512));
+        keys.extend(std::iter::repeat_n(1i32, 512));
+        keys.push(2i32);
+        let payload = vec![[7u8; 128]; 1025];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::FixedSizeBinary(128), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(FixedSizeBinaryArray::try_from_iter(payload.into_iter())?),
+            ],
+        )?;
+        let input_mem = get_record_batch_memory_size(&batch);
+        let completed_sliced = batch.slice(0, 1024).get_sliced_size()?;
+        let indices_bytes = 1024 * size_of::<(usize, usize)>();
+        let exact_limit = input_mem + indices_bytes + completed_sliced;
+        let ordering: LexOrdering =
+            [PhysicalSortExpr::new_default(col("a", &schema)?)].into();
+
+        for kind in POOL_KINDS {
+            // exact_limit - 1: input + interleave_indices fit; output reservation misses by 1 byte.
+            let (p_fail, c_fail) = make_limited_ctx(kind, exact_limit - 1)?;
+            let exec_fail = Arc::new(PartialSortExec::new(
+                ordering.clone(),
+                TestMemoryExec::try_new_exec(
+                    &[vec![batch.clone()]],
+                    Arc::clone(&schema),
+                    None,
+                )?,
+                1,
+            ));
+            assert!(matches!(
+                collect(exec_fail, c_fail).await.unwrap_err(),
+                DataFusionError::ResourcesExhausted(_)
+            ));
+            assert_eq!(p_fail.reserved(), 0);
+
+            // exact_limit: succeeds and emits all rows.
+            let (p_ok, c_ok) = make_limited_ctx(kind, exact_limit)?;
+            let exec_ok = Arc::new(PartialSortExec::new(
+                ordering.clone(),
+                TestMemoryExec::try_new_exec(
+                    &[vec![batch.clone()]],
+                    Arc::clone(&schema),
+                    None,
+                )?,
+                1,
+            ));
+            let out = collect(exec_ok, c_ok).await?;
+            assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1025);
+            assert_eq!(p_ok.reserved(), 0);
+        }
+
+        // fetch = Some(1) with suffix ordering must only reserve output bytes up to
+        // the processed prefix, not skipped trailing prefixes.
+        let mut fetch_a = vec![0i32; 4];
+        fetch_a.extend(std::iter::repeat_n(1i32, 1024));
+        fetch_a.push(2i32);
+        let mut fetch_b = vec![3, 2, 1, 0];
+        fetch_b.extend(0..1024i32);
+        fetch_b.push(0);
+        let fetch_payload = vec![[9u8; 128]; 1029];
+        let fetch_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("p", DataType::FixedSizeBinary(128), false),
+        ]));
+        let fetch_batch = RecordBatch::try_new(
+            Arc::clone(&fetch_schema),
+            vec![
+                Arc::new(Int32Array::from(fetch_a)),
+                Arc::new(Int32Array::from(fetch_b)),
+                Arc::new(FixedSizeBinaryArray::try_from_iter(
+                    fetch_payload.into_iter(),
+                )?),
+            ],
+        )?;
+        let fetch_input_mem = get_record_batch_memory_size(&fetch_batch);
+        let fetch_indices_bytes = size_of::<(usize, usize)>();
+        let first_prefix_scratch = 4 * size_of::<u32>();
+        let first_prefix_output = fetch_batch.slice(0, 4).get_sliced_size()?;
+        let full_completed_output = fetch_batch.slice(0, 1028).get_sliced_size()?;
+        let tight_limit = fetch_input_mem
+            + fetch_indices_bytes
+            + first_prefix_scratch.max(first_prefix_output);
+        assert!(
+            tight_limit < fetch_input_mem + fetch_indices_bytes + full_completed_output
+        );
+        let fetch_ordering: LexOrdering = [
+            PhysicalSortExpr::new_default(col("a", &fetch_schema)?),
+            PhysicalSortExpr::new_default(col("b", &fetch_schema)?),
+        ]
+        .into();
+
+        for kind in POOL_KINDS {
+            let (p_fetch, c_fetch) = make_limited_ctx(kind, tight_limit)?;
+            let exec_fetch = Arc::new(
+                PartialSortExec::new(
+                    fetch_ordering.clone(),
+                    TestMemoryExec::try_new_exec(
+                        &[vec![fetch_batch.clone()]],
+                        Arc::clone(&fetch_schema),
+                        None,
+                    )?,
+                    1,
+                )
+                .with_fetch(Some(1)),
+            );
+            let out = collect(exec_fetch, c_fetch).await?;
+            assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            assert_eq!(
+                out[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .value(0),
+                0
+            );
+            assert_eq!(p_fetch.reserved(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_sort_fetch_zero_and_early_drop() -> Result<()> {
+        use datafusion_common::utils::memory::get_record_batch_memory_size;
+        use std::sync::atomic::Ordering;
+
+        let batch = test::build_table_i32(
+            ("a", &vec![1; 512]),
+            ("b", &(0..512).collect()),
+            ("c", &(0..512).collect()),
+        );
+        let schema = batch.schema();
+        let ordering = abc_ordering(&schema)?;
+        let b_mem = get_record_batch_memory_size(&batch);
+        let mut a2 = vec![1i32; 512];
+        a2.push(2);
+        let b2 = test::build_table_i32(
+            ("a", &a2),
+            ("b", &(0..513).collect()),
+            ("c", &(0..513).collect()),
+        );
+
+        for kind in POOL_KINDS {
+            // fetch == Some(0) under 0-byte pool must not poll upstream.
+            let (p0, c0) = make_limited_ctx(kind, 0)?;
+            let (mut s0, polls0) = make_counting_stream(
+                Arc::clone(&schema),
+                vec![Ok(batch.clone())],
+                ordering.clone(),
+                1,
+                Some(0),
+                &c0,
+            );
+            assert!(s0.next().await.is_none());
+            assert_eq!(polls0.load(Ordering::SeqCst), 0);
+            assert_eq!(p0.reserved(), 0);
+
+            // Early drop while pending is non-empty frees reservation back to 0.
+            let (p1, c1) = make_limited_ctx(kind, b_mem * 4)?;
+            let (mut s1, _) = make_counting_stream(
+                Arc::clone(&schema),
+                vec![Ok(b2.clone())],
+                ordering.clone(),
+                1,
+                None,
+                &c1,
+            );
+            let _first = s1.next().await.unwrap()?;
+            assert!(p1.reserved() > 0);
+            drop(s1);
+            assert_eq!(p1.reserved(), 0);
+
+            // Mid-stream fetch exhaustion closes upstream and frees pending reservation immediately.
+            let (p2, c2) = make_limited_ctx(kind, b_mem * 4)?;
+            let (mut s2, polls2) = make_counting_stream(
+                Arc::clone(&schema),
+                vec![Ok(b2.clone()), Ok(batch.clone())],
+                ordering.clone(),
+                1,
+                Some(128),
+                &c2,
+            );
+            let out = s2.next().await.unwrap()?;
+            assert_eq!(out.num_rows(), 128);
+            assert_eq!(p2.reserved(), 0);
+            let polled = polls2.load(Ordering::SeqCst);
+            assert!(s2.next().await.is_none());
+            assert_eq!(polls2.load(Ordering::SeqCst), polled);
+        }
         Ok(())
     }
 }
