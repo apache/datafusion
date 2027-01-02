@@ -429,9 +429,12 @@ fn push_down_all_join(
     let mut join_conditions = vec![];
     let mut checker = ColumnChecker::new(left_schema, right_schema);
     for predicate in predicates {
-        if left_preserved && checker.is_left_only(&predicate) {
+        // A volatile predicate must run once per row of the join output, so it
+        // is never pushed to an input, even if it reads columns of one side only.
+        let is_volatile = predicate.is_volatile();
+        if !is_volatile && left_preserved && checker.is_left_only(&predicate) {
             left_push.push(predicate);
-        } else if right_preserved && checker.is_right_only(&predicate) {
+        } else if !is_volatile && right_preserved && checker.is_right_only(&predicate) {
             right_push.push(predicate);
         } else if is_inner_join && can_evaluate_as_join_condition(&predicate)? {
             // Here we do not differ it is eq or non-eq predicate, ExtractEquijoinPredicate will extract the eq predicate
@@ -453,7 +456,10 @@ fn push_down_all_join(
 
     let mut on_filter_join_conditions = vec![];
     for on in on_filter {
-        if on_left_preserved && checker.is_left_only(&on) {
+        // A volatile condition must run once per candidate pair of rows.
+        if on.is_volatile() {
+            on_filter_join_conditions.push(on)
+        } else if on_left_preserved && checker.is_left_only(&on) {
             left_push.push(on)
         } else if on_right_preserved && checker.is_right_only(&on) {
             right_push.push(on)
