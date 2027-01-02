@@ -1882,10 +1882,10 @@ SELECT session_user(1);
 query error DataFusion error: Schema error: No field named system_user\.
 SELECT system_user;
 
-query error DataFusion error: Error during planning: Invalid function 'system_user'\.
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 19"\)
 SELECT system_user();
 
-query error DataFusion error: Error during planning: Invalid function 'system_user'\.
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 19"\)
 SELECT system_user(1);
 
 query error DataFusion error: Schema error: No field named user\.
@@ -1900,10 +1900,10 @@ SELECT user(1);
 query error DataFusion error: Schema error: No field named current_role\.
 SELECT current_role;
 
-query error DataFusion error: Error during planning: Invalid function 'current_role'\.
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 20"\)
 SELECT current_role();
 
-query error DataFusion error: Error during planning: Invalid function 'current_role'\.
+query error DataFusion error: SQL error: ParserError\("Expected: end of statement, found: \( at Line: 1, Column: 20"\)
 SELECT current_role(1);
 
 query error DataFusion error: Schema error: No field named current_catalog\.

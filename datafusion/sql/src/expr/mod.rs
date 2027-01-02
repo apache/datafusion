@@ -12,8 +12,9 @@ use datafusion_expr::planner::{
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CastFormat, CastKind, CeilFloorKind,
     DataType as SQLDataType, DateTimeField, DictionaryField, Expr as SQLExpr,
-    ExprWithAlias as SQLExprWithAlias, JsonPath, JsonPathElem, MapEntry, Spanned,
-    StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
+    ExprWithAlias as SQLExprWithAlias, InTarget, JsonPath, JsonPathElem, LikeKind,
+    MapEntry, Spanned, StructField, Subscript, TrimWhereField, TypedString, Value,
+    ValueWithSpan,
 };
 use sqlparser::ast::{Query, Visit, Visitor};
 
@@ -496,11 +497,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 )))
             }
 
-            SQLExpr::IsNull(expr) => Ok(Expr::IsNull(Box::new(
+            SQLExpr::IsNull { expr, syntax: _ } => Ok(Expr::IsNull(Box::new(
                 self.sql_expr_to_logical_expr(*expr, schema, planner_context)?,
             ))),
 
-            SQLExpr::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(
+            SQLExpr::IsNotNull { expr, syntax: _ } => Ok(Expr::IsNotNull(Box::new(
                 self.sql_expr_to_logical_expr(*expr, schema, planner_context)?,
             ))),
 
@@ -584,11 +585,36 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 )?),
             ))),
 
-            SQLExpr::InList {
+            SQLExpr::In {
                 expr,
-                list,
+                target,
                 negated,
-            } => self.sql_in_list_to_expr(*expr, list, negated, schema, planner_context),
+                global,
+            } => {
+                if global {
+                    return not_impl_err!("GLOBAL IN is not supported");
+                }
+                match target {
+                    InTarget::List(list) => self.sql_in_list_to_expr(
+                        *expr,
+                        list,
+                        negated,
+                        schema,
+                        planner_context,
+                    ),
+                    InTarget::Subquery(subquery) => self.parse_in_subquery(
+                        *expr,
+                        *subquery,
+                        negated,
+                        schema,
+                        planner_context,
+                    ),
+                    InTarget::Unnest(_) => not_impl_err!("IN UNNEST is not supported"),
+                    InTarget::Table { .. } => {
+                        not_impl_err!("IN <table name> is not supported")
+                    }
+                }
+            }
 
             SQLExpr::Like {
                 negated,
@@ -596,16 +622,22 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 pattern,
                 escape_char,
                 any,
-            } => self.sql_like_to_expr(
-                negated,
-                *expr,
-                *pattern,
-                escape_char,
-                schema,
-                planner_context,
-                false,
-                any,
-            ),
+                kind,
+            } => {
+                if kind != LikeKind::Like {
+                    return not_impl_err!("{kind} is not supported");
+                }
+                self.sql_like_to_expr(
+                    negated,
+                    *expr,
+                    *pattern,
+                    escape_char,
+                    schema,
+                    planner_context,
+                    false,
+                    any,
+                )
+            }
 
             SQLExpr::ILike {
                 negated,
@@ -758,13 +790,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
             SQLExpr::Exists { subquery, negated } => {
                 self.parse_exists_subquery(*subquery, negated, schema, planner_context)
-            }
-            SQLExpr::InSubquery {
-                expr,
-                subquery,
-                negated,
-            } => {
-                self.parse_in_subquery(*expr, *subquery, negated, schema, planner_context)
             }
             SQLExpr::Subquery(subquery) => {
                 self.parse_scalar_subquery(*subquery, schema, planner_context)

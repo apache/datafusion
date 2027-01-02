@@ -159,7 +159,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 partitions,
                 json_path,
                 sample,
-                index_hints,
+                index_directives,
+                inheritance,
             } => {
                 if !with_hints.is_empty() {
                     return not_impl_err!("Table hints are not supported");
@@ -179,7 +180,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 if sample.is_some() {
                     return not_impl_err!("TABLESAMPLE on tables is not supported");
                 }
-                if !index_hints.is_empty() {
+                if inheritance.is_some() {
+                    return not_impl_err!("Table inheritance is not supported");
+                }
+                if !index_directives.is_empty() {
                     return not_impl_err!("Table index hints are not supported");
                 }
                 if let Some(TableFunctionArgs { args, settings }) = args {
