@@ -627,6 +627,304 @@ mod tests {
         assert!(listing_options.table_partition_cols.is_empty());
     }
 
+    /// Infers `table_partition_cols` for an auto-detected listing table with a
+    /// data file at `data_rel` plus the `(relative path, empty?)` entries in
+    /// `markers`, all under a fresh temp dir.
+    async fn inferred_partition_cols(
+        data_rel: &[&str],
+        markers: &[(&[&str], bool)],
+    ) -> Vec<(String, DataType)> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = PathBuf::from(dir.path());
+        data.extend(data_rel);
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        write_csv(&data, "a\n1\n");
+        for (rel, empty) in markers {
+            let mut path = PathBuf::from(dir.path());
+            path.extend(*rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if *empty {
+                File::create_new(&path).unwrap();
+            } else {
+                write_csv(&path, "checksum-bytes\n");
+            }
+        }
+
+        let (factory, state) = factory_and_state();
+        let cmd = CreateExternalTable::builder(
+            TableReference::bare("foo"),
+            dir.path().to_str().unwrap().to_string(),
+            "csv",
+            Arc::new(DFSchema::empty()),
+        )
+        .with_options(HashMap::from([("format.has_header".into(), "true".into())]))
+        .build();
+        let table = factory.create(&state, &cmd).await.unwrap();
+        table
+            .downcast_ref::<ListingTable>()
+            .unwrap()
+            .options()
+            .table_partition_cols
+            .clone()
+    }
+
+    fn dict_utf8() -> DataType {
+        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8))
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_skips_root_marker() {
+        // A 0-byte root `_SUCCESS` (what Spark writes) must not mix with `year=`.
+        let cols =
+            inferred_partition_cols(&["year=2023", "data.csv"], &[(&["_SUCCESS"], true)])
+                .await;
+        assert_eq!(cols, vec![(String::from("year"), dict_utf8())]);
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_skips_nested_marker() {
+        let cols = inferred_partition_cols(
+            &["year=2023", "month=01", "data.csv"],
+            &[(&["year=2023", "_SUCCESS"], true)],
+        )
+        .await;
+        assert_eq!(
+            cols,
+            vec![
+                (String::from("year"), dict_utf8()),
+                (String::from("month"), dict_utf8()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_skips_nonempty_crc_marker() {
+        // A non-empty `._SUCCESS.crc` (Hadoop's local checksum) is skipped by
+        // name, not by being empty.
+        let cols = inferred_partition_cols(
+            &["year=2023", "data.csv"],
+            &[(&["._SUCCESS.crc"], false)],
+        )
+        .await;
+        assert_eq!(cols, vec![(String::from("year"), dict_utf8())]);
+    }
+
+    #[tokio::test]
+    async fn test_validate_partitions_mismatch_still_errors_with_marker() {
+        // Skipping the marker must still reject a wrong declaration: the real
+        // files infer `year`, so declaring `month` fails.
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = PathBuf::from(dir.path());
+        data.extend(["year=2023", "data.csv"]);
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        write_csv(&data, "a\n1\n");
+        File::create_new(dir.path().join("_SUCCESS")).unwrap();
+
+        let (factory, state) = factory_and_state();
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("month", DataType::Int32, true),
+        ]))
+        .unwrap();
+        let cmd = CreateExternalTable::builder(
+            TableReference::bare("foo"),
+            dir.path().to_str().unwrap().to_string(),
+            "csv",
+            Arc::new(schema),
+        )
+        .with_partition_cols(vec!["month".into()])
+        .with_options(HashMap::from([("format.has_header".into(), "true".into())]))
+        .build();
+        let err = factory.create(&state, &cmd).await.unwrap_err();
+        assert_error_contains(
+            err,
+            r#"Inferred partitions to be ["year"], but got ["month"]"#,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_partitions_all_hidden_falls_back() {
+        // When every sampled file is hidden, the fallback still rejects a wrong
+        // declaration instead of reading the location as unpartitioned.
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = PathBuf::from(dir.path());
+        data.extend(["year=2023", "_part.csv"]);
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        write_csv(&data, "a\n1\n");
+
+        let (factory, state) = factory_and_state();
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("month", DataType::Int32, true),
+        ]))
+        .unwrap();
+        let cmd = CreateExternalTable::builder(
+            TableReference::bare("foo"),
+            dir.path().to_str().unwrap().to_string(),
+            "csv",
+            Arc::new(schema),
+        )
+        .with_partition_cols(vec!["month".into()])
+        .with_options(HashMap::from([("format.has_header".into(), "true".into())]))
+        .build();
+        let err = factory.create(&state, &cmd).await.unwrap_err();
+        assert_error_contains(
+            err,
+            r#"Inferred partitions to be ["year"], but got ["month"]"#,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_keeps_underscore_partition_dir() {
+        // The `=` exemption keeps a `_col=1` partition dir (as Spark does) even
+        // next to a `_SUCCESS` marker.
+        let cols =
+            inferred_partition_cols(&["_col=1", "data.csv"], &[(&["_SUCCESS"], true)])
+                .await;
+        assert_eq!(cols, vec![(String::from("_col"), dict_utf8())]);
+    }
+
+    /// Like [`inferred_partition_cols`] but lists subdirectories, so a hidden
+    /// *intermediate* directory is actually seen during inference.
+    async fn infer_cols_listing_subdirs(files: &[&[&str]]) -> Vec<(String, DataType)> {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in files {
+            let mut path = PathBuf::from(dir.path());
+            path.extend(*rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_csv(&path, "a\n1\n");
+        }
+        let mut cfg = SessionConfig::new();
+        cfg.options_mut()
+            .execution
+            .listing_table_ignore_subdirectory = false;
+        let state = SessionContext::new_with_config(cfg).state();
+        let factory = ListingTableFactory::new();
+        let cmd = CreateExternalTable::builder(
+            TableReference::bare("foo"),
+            dir.path().to_str().unwrap().to_string(),
+            "csv",
+            Arc::new(DFSchema::empty()),
+        )
+        .with_options(HashMap::from([("format.has_header".into(), "true".into())]))
+        .build();
+        let table = factory.create(&state, &cmd).await.unwrap();
+        table
+            .downcast_ref::<ListingTable>()
+            .unwrap()
+            .options()
+            .table_partition_cols
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_skips_hidden_subdirectory() {
+        // A `_temporary/` leftover is hidden by an intermediate segment, not the
+        // file name; it must still be skipped when subdirectories are listed.
+        let cols = infer_cols_listing_subdirs(&[
+            &["year=2023", "data.csv"],
+            &["_temporary", "0", "data.csv"],
+        ])
+        .await;
+        assert_eq!(cols, vec![(String::from("year"), dict_utf8())]);
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_skips_dot_equals_subdirectory() {
+        // Unlike `_`, the `=` exemption does not apply to `.`: `.s=1` stays
+        // hidden (as Spark does).
+        let cols = infer_cols_listing_subdirs(&[
+            &["year=2023", "data.csv"],
+            &["year=2023", ".s=1", "data.csv"],
+        ])
+        .await;
+        assert_eq!(cols, vec![(String::from("year"), dict_utf8())]);
+    }
+
+    #[tokio::test]
+    async fn test_infer_partitions_filters_hidden_before_sampling() {
+        // `.crc` files the store lists before the data must not fill the 10-file
+        // sample and hide `year` (InMemory lists sorted; hidden files are held
+        // back as read).
+        use object_store::{ObjectStoreExt, PutPayload, memory::InMemory};
+        use url::Url;
+        let store = Arc::new(InMemory::new());
+        for i in 0..12 {
+            store
+                .put(
+                    &format!("t/.part-{i:02}.crc").into(),
+                    PutPayload::from_static(b"x"),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .put(
+                &"t/year=2023/data.csv".into(),
+                PutPayload::from_static(b"a\n1\n"),
+            )
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_object_store(&Url::parse("memory://").unwrap(), store);
+
+        let factory = ListingTableFactory::new();
+        let cmd = CreateExternalTable::builder(
+            TableReference::bare("foo"),
+            "memory:///t/".to_string(),
+            "csv",
+            Arc::new(DFSchema::empty()),
+        )
+        .with_options(HashMap::from([("format.has_header".into(), "true".into())]))
+        .build();
+        let table = factory.create(&ctx.state(), &cmd).await.unwrap();
+        let cols = table
+            .downcast_ref::<ListingTable>()
+            .unwrap()
+            .options()
+            .table_partition_cols
+            .clone();
+        assert_eq!(cols, vec![(String::from("year"), dict_utf8())]);
+    }
+
+    #[tokio::test]
+    async fn test_validate_partitions_declared_match_with_marker() {
+        // Explicit `PARTITIONED BY`: a root `_SUCCESS` must not block a correct
+        // `year` declaration.
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = PathBuf::from(dir.path());
+        data.extend(["year=2023", "data.csv"]);
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        write_csv(&data, "a\n1\n");
+        File::create_new(dir.path().join("_SUCCESS")).unwrap();
+
+        let (factory, state) = factory_and_state();
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("year", DataType::Int32, true),
+        ]))
+        .unwrap();
+        let cmd = CreateExternalTable::builder(
+            TableReference::bare("foo"),
+            dir.path().to_str().unwrap().to_string(),
+            "csv",
+            Arc::new(schema),
+        )
+        .with_partition_cols(vec!["year".into()])
+        .with_options(HashMap::from([("format.has_header".into(), "true".into())]))
+        .build();
+        let table = factory.create(&state, &cmd).await.unwrap();
+        let cols: Vec<String> = table
+            .downcast_ref::<ListingTable>()
+            .unwrap()
+            .options()
+            .table_partition_cols
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(cols, vec!["year".to_string()]);
+    }
+
     #[tokio::test]
     async fn test_create_with_multiple_locations() {
         let dir = tempfile::tempdir().unwrap();
