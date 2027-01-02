@@ -4976,3 +4976,159 @@ fn test_table_scan_with_skip() -> Result<()> {
     assert_snapshot!(scan(None, Some(10))?, @"SELECT * FROM t1 LIMIT 10");
     Ok(())
 }
+
+#[test]
+fn test_unparse_join_filter_below_subquery_alias() -> Result<()> {
+    let t_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let u_schema = Schema::new(vec![Field::new("c", DataType::Int32, false)]);
+
+    let scan_t = || -> Result<LogicalPlan> {
+        table_scan(Some("t"), &t_schema, Some(vec![0]))?.build()
+    };
+
+    let left_u = || -> Result<LogicalPlan> {
+        table_scan(Some("u"), &u_schema, Some(vec![0]))?.build()
+    };
+
+    // Aliased Filter -> TableScan on the right side of a cross join.
+    let right = LogicalPlanBuilder::from(scan_t()?)
+        .filter(col("t.a").eq(lit(2)))?
+        .alias("q")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left_u()?)
+        .cross_join(right)?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT u.c, q.a FROM u CROSS JOIN t AS q WHERE (q.a = 2)"
+    );
+
+    // Aliased Filter -> TableScan on the left side of a cross join.
+    let left_t = LogicalPlanBuilder::from(scan_t()?)
+        .filter(col("t.a").eq(lit(2)))?
+        .alias("q")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left_t)
+        .cross_join(left_u()?)?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT q.a, u.c FROM t AS q CROSS JOIN u WHERE (q.a = 2)"
+    );
+
+    // Outer join: hoisted filter must stay in ON (not WHERE) and use the alias.
+    let right = LogicalPlanBuilder::from(scan_t()?)
+        .filter(col("t.a").eq(lit(2)))?
+        .alias("q")?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left_u()?)
+        .join(
+            right,
+            datafusion_expr::JoinType::Left,
+            (vec!["u.c"], vec!["q.a"]),
+            None,
+        )?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT u.c, q.a FROM u LEFT OUTER JOIN t AS q ON u.c = q.a AND (q.a = 2)"
+    );
+
+    // Filter above SubqueryAlias: Filter pops before the alias is recorded.
+    let right = LogicalPlanBuilder::from(scan_t()?)
+        .alias("q")?
+        .filter(col("q.a").eq(lit(2)))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left_u()?)
+        .cross_join(right)?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT u.c, q.a FROM u CROSS JOIN t AS q WHERE (q.a = 2)"
+    );
+
+    // Unaliased Filter over TableScan keeps the base table qualifier.
+    let right = LogicalPlanBuilder::from(scan_t()?)
+        .filter(col("t.a").eq(lit(2)))?
+        .build()?;
+    let plan = LogicalPlanBuilder::from(left_u()?)
+        .cross_join(right)?
+        .build()?;
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT u.c, t.a FROM u CROSS JOIN t WHERE (t.a = 2)"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_unparse_join_aliased_filter_dedup_and_subquery() -> Result<()> {
+    let schema = Schema::new(vec![
+        Field::new("n_nationkey", DataType::Int32, false),
+        Field::new("n_name", DataType::Utf8, false),
+    ]);
+    let supplier_schema = Schema::new(vec![
+        Field::new("s_suppkey", DataType::Int32, false),
+        Field::new("s_nationkey", DataType::Int32, false),
+    ]);
+
+    // Same predicate in Filter and table_scan.filters (Inexact pushdown): after
+    // alias rewriting both become identical and must be deduplicated.
+    let scan = table_scan_with_filters(
+        Some("nation"),
+        &schema,
+        Some(vec![0, 1]),
+        vec![col("n_name").eq(lit("FRANCE"))],
+    )?
+    .build()?;
+    let right = LogicalPlanBuilder::from(scan)
+        .filter(col("nation.n_name").eq(lit("FRANCE")))?
+        .alias("n1")?
+        .build()?;
+    let left =
+        table_scan(Some("supplier"), &supplier_schema, Some(vec![0, 1]))?.build()?;
+
+    let plan = LogicalPlanBuilder::from(left)
+        .join(
+            right,
+            datafusion_expr::JoinType::Inner,
+            (vec!["supplier.s_nationkey"], vec!["n1.n_nationkey"]),
+            None,
+        )?
+        .build()?;
+
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql.matches("n_name = 'FRANCE'").count(),
+        1,
+        "expected deduplicated filter, got: {sql}"
+    );
+    assert_snapshot!(
+        sql,
+        @r#"SELECT supplier.s_suppkey, supplier.s_nationkey, n1.n_nationkey, n1.n_name FROM supplier INNER JOIN nation AS n1 ON supplier.s_nationkey = n1.n_nationkey WHERE (n1.n_name = 'FRANCE')"#
+    );
+
+    // Subquery expression in Filter: rewrite only the outer LHS column, leaving
+    // the subquery's inner columns untouched.
+    let subquery_schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let subquery_plan = table_scan(Some("subquery_table"), &subquery_schema, None)?
+        .project(vec![col("subquery_table.id")])?
+        .build()?;
+
+    let t_schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let right = table_scan(Some("t"), &t_schema, Some(vec![0]))?
+        .filter(in_subquery(col("t.a"), Arc::new(subquery_plan)))?
+        .alias("q")?
+        .build()?;
+    let u_schema = Schema::new(vec![Field::new("c", DataType::Int32, false)]);
+    let left = table_scan(Some("u"), &u_schema, Some(vec![0]))?.build()?;
+    let plan = LogicalPlanBuilder::from(left).cross_join(right)?.build()?;
+
+    assert_snapshot!(
+        plan_to_sql(&plan)?,
+        @"SELECT u.c, q.a FROM u CROSS JOIN t AS q WHERE q.a IN (SELECT subquery_table.id FROM subquery_table)"
+    );
+
+    Ok(())
+}

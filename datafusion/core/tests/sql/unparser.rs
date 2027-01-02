@@ -762,6 +762,60 @@ async fn optimized_filter_with_subquery_alias() -> Result<()> {
 }
 
 #[tokio::test]
+async fn optimized_join_filter_below_table_alias() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE t (a INT) AS VALUES (1), (2)")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("CREATE TABLE u (c INT) AS VALUES (1), (10)")
+        .await?
+        .collect()
+        .await?;
+
+    let cases = [
+        (
+            "SELECT t.a, q.a AS b FROM t CROSS JOIN t q WHERE q.a = 2",
+            "SELECT t.a, q.a AS b FROM t CROSS JOIN t AS q WHERE (q.a = 2)",
+        ),
+        (
+            "SELECT u.c, q.a FROM u CROSS JOIN t q WHERE q.a = 2",
+            "SELECT u.c, q.a FROM u CROSS JOIN t AS q WHERE (q.a = 2)",
+        ),
+        (
+            "SELECT q.a, u.c FROM t q CROSS JOIN u WHERE q.a = 2",
+            "SELECT q.a, u.c FROM t AS q CROSS JOIN u WHERE (q.a = 2)",
+        ),
+        (
+            "SELECT t.a, q.a AS b FROM t INNER JOIN t q ON t.a < q.a WHERE q.a = 2",
+            "SELECT t.a, q.a AS b FROM t INNER JOIN t AS q ON (t.a < q.a) WHERE (q.a = 2)",
+        ),
+        (
+            "SELECT u.c, q.a FROM u LEFT JOIN t q ON u.c = q.a AND q.a > 0",
+            "SELECT u.c, q.a FROM u LEFT OUTER JOIN t AS q ON u.c = q.a AND (q.a > 0)",
+        ),
+    ];
+
+    for (original, expected_sql) in cases {
+        let df = ctx.sql(original).await?;
+        let expected_batches = df.clone().collect().await?;
+        let plan = df.into_optimized_plan()?;
+        let unparsed_sql = plan_to_sql(&plan)?.to_string();
+        assert_eq!(unparsed_sql, expected_sql, "for query: {original}");
+
+        let actual_batches = ctx.sql(&unparsed_sql).await?.collect().await?;
+        let expected_sorted = sort_batches(&ctx, expected_batches).await?;
+        let actual_sorted = sort_batches(&ctx, actual_batches).await?;
+        assert_eq!(
+            expected_sorted, actual_sorted,
+            "unparsed query returned different rows for {original}: {unparsed_sql}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn optimized_count_over_filter_empty_projection() -> Result<()> {
     let ctx = SessionContext::new();
     ctx.sql("create table t (id int)").await?.collect().await?;
