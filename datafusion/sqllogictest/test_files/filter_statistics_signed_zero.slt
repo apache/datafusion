@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Opposite signs of zero compare equal. Two distinct aggregates keep the
+# optimizer from rewriting a single COUNT(DISTINCT) as a GROUP BY.
+query I
+COPY (SELECT CAST('-0' AS DOUBLE) AS x, CAST(0 AS REAL) AS y, value AS k FROM range(4))
+TO 'test_files/scratch/filter_statistics_signed_zero/zeros.parquet' STORED AS PARQUET;
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE zeros STORED AS PARQUET LOCATION 'test_files/scratch/filter_statistics_signed_zero/zeros.parquet';
+
+query II
+SELECT count(DISTINCT x), count(DISTINCT k) FROM zeros WHERE x >= 0.0;
+----
+1 4
+
+query II
+SELECT count(DISTINCT x), count(DISTINCT k) FROM zeros WHERE x = 0.0;
+----
+1 4
+
+query II
+SELECT count(DISTINCT y), count(DISTINCT k) FROM zeros WHERE y <= CAST('-0' AS REAL);
+----
+1 4
+
+query II
+SELECT count(DISTINCT y), count(DISTINCT k) FROM zeros WHERE y = CAST('-0' AS REAL);
+----
+1 4
+
+query II
+SELECT count(DISTINCT x), count(DISTINCT k) FROM zeros WHERE x >= 0.0 AND k >= 1;
+----
+1 3
+
+query II
+SELECT count(DISTINCT x), count(DISTINCT k) FROM zeros WHERE x < 0.0;
+----
+0 0
