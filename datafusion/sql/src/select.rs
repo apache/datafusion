@@ -1297,8 +1297,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         using_columns: &mut LazyUsingColumns,
         empty_from: bool,
         planner_context: &mut PlannerContext,
-        options: WildcardAdditionalOptions,
+        mut options: WildcardAdditionalOptions,
     ) -> Result<WildcardOptions> {
+        self.normalize_idents(&mut options.opt_exclude);
+        self.normalize_idents(&mut options.opt_except);
+        if let Some(replace) = &mut options.opt_replace {
+            for item in &mut replace.items {
+                self.normalize_idents(&mut item.column_name);
+            }
+        }
         let planned_option = WildcardOptions {
             ilike: options.opt_ilike,
             exclude: options.opt_exclude,
