@@ -130,7 +130,22 @@ impl<'a> FunctionDecodeCtx<'a> {
     }
 }
 
-type FunctionDecoder<F> = fn(&[u8], &FunctionDecodeCtx<'_>) -> Result<Arc<F>>;
+type DynamicFunctionDecoderFn<F> =
+    Box<dyn Fn(&[u8], &FunctionDecodeCtx<'_>) -> Result<Arc<F>> + Send + Sync>;
+
+enum FunctionDecoder<F> {
+    Static(fn(&[u8], &FunctionDecodeCtx<'_>) -> Result<Arc<F>>),
+    Dynamic(DynamicFunctionDecoderFn<F>),
+}
+
+impl<F> FunctionDecoder<F> {
+    fn call(&self, payload: &[u8], ctx: &FunctionDecodeCtx<'_>) -> Result<Arc<F>> {
+        match self {
+            Self::Static(f) => f(payload, ctx),
+            Self::Dynamic(f) => f(payload, ctx),
+        }
+    }
+}
 
 fn decode_self_encoded<F: 'static>(
     task_ctx: &TaskContext,
@@ -147,7 +162,7 @@ fn decode_self_encoded<F: 'static>(
         .and_then(|r| r.decoder::<F, FunctionDecoder<F>>(type_name))
     {
         let ctx = FunctionDecodeCtx::new(task_ctx);
-        return decoder(payload, &ctx);
+        return decoder.call(payload, &ctx);
     }
     let mut registered: Vec<&str> = registry
         .as_deref()
@@ -171,6 +186,7 @@ macro_rules! define_udf_from_proto {
     (
         $(#[$trait_doc:meta])*
         trait $trait_name:ident : $impl_trait:ident => $wrapper:ident,
+        register_fn: $register_fn:ident,
         names_fn: $names_fn:ident,
         kind_label: $kind_label:literal
     ) => {
@@ -214,9 +230,37 @@ macro_rules! define_udf_from_proto {
             fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
                 registry.register_decoder::<$wrapper, Self, FunctionDecoder<$wrapper>>(
                     Self::NAME,
-                    Self::try_from_proto,
+                    FunctionDecoder::Static(Self::try_from_proto),
                 )
             }
+        }
+
+        #[doc = concat!(
+            "Register a dynamic ", $kind_label, " decoder in `registry` under `name`.\n\n",
+            "`owner_id` identifies the caller for idempotent re-registration; see\n",
+            "[`ProtoDecoderRegistry::register_dynamic_decoder`].\n\n",
+            "# Public Only for Internal Use:\n\n",
+            "This is not a public API and is for internal use only; see [API policy] for details.\n\n",
+            "[API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis"
+        )]
+        #[doc(hidden)]
+        pub fn $register_fn<F>(
+            registry: &mut ProtoDecoderRegistry,
+            name: &str,
+            owner_id: Option<usize>,
+            decoder: F,
+        ) -> Result<()>
+        where
+            F: Fn(&[u8], &FunctionDecodeCtx<'_>) -> Result<Arc<$wrapper>>
+                + Send
+                + Sync
+                + 'static,
+        {
+            registry.register_dynamic_decoder::<$wrapper, FunctionDecoder<$wrapper>>(
+                name,
+                owner_id,
+                FunctionDecoder::Dynamic(Box::new(decoder)),
+            )
         }
 
         #[doc = concat!("Every ", $kind_label, " type name registered in `registry`, in arbitrary order.")]
@@ -319,6 +363,7 @@ define_udf_from_proto! {
     /// NotAScalarUdf::register_proto(&mut registry).unwrap();
     /// ```
     trait ScalarUdfFromProto : ScalarUDFImpl => ScalarUDF,
+    register_fn: register_scalar_udf_decoder,
     names_fn: scalar_udf_names,
     kind_label: "scalar UDF"
 }
@@ -330,6 +375,7 @@ define_udf_from_proto! {
     /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
     /// every function kind.
     trait AggregateUdfFromProto : AggregateUDFImpl => AggregateUDF,
+    register_fn: register_aggregate_udf_decoder,
     names_fn: aggregate_udf_names,
     kind_label: "aggregate UDF"
 }
@@ -341,6 +387,7 @@ define_udf_from_proto! {
     /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
     /// every function kind.
     trait WindowUdfFromProto : WindowUDFImpl => WindowUDF,
+    register_fn: register_window_udf_decoder,
     names_fn: window_udf_names,
     kind_label: "window UDF"
 }
@@ -352,6 +399,7 @@ define_udf_from_proto! {
     /// See [`ScalarUdfFromProto`] for an example. The steps are the same for
     /// every function kind.
     trait HigherOrderUdfFromProto : HigherOrderUDFImpl => HigherOrderUDF,
+    register_fn: register_higher_order_udf_decoder,
     names_fn: higher_order_udf_names,
     kind_label: "higher-order function"
 }
@@ -662,6 +710,169 @@ mod tests {
             ),
             "{missing}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_closure_decoders_work_for_all_four_udf_kinds_and_coexist_with_static()
+    -> Result<()> {
+        let mut config = SessionConfig::new();
+        config.update_extension(StubScalar::register_proto)?;
+
+        let scalar_prefix = "dyn_scalar".to_string();
+        config.update_extension(|reg: &mut ProtoDecoderRegistry| {
+            register_scalar_udf_decoder(
+                reg,
+                "test.DynScalar",
+                Some(1),
+                move |payload, _ctx| {
+                    let suffix = std::str::from_utf8(payload).unwrap_or("");
+                    Ok(Arc::new(ScalarUDF::new_from_impl(StubScalar::new(
+                        &format!("{scalar_prefix}:{suffix}"),
+                    ))))
+                },
+            )
+        })?;
+
+        let agg_tag = "dyn_agg_state".to_string();
+        config.update_extension(|reg: &mut ProtoDecoderRegistry| {
+            register_aggregate_udf_decoder(
+                reg,
+                "test.DynAgg",
+                Some(1),
+                move |payload, _ctx| {
+                    assert_eq!(payload, b"agg_payload");
+                    assert_eq!(agg_tag, "dyn_agg_state");
+                    Ok(Arc::new(AggregateUDF::new_from_impl(StubAgg(
+                        Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+                    ))))
+                },
+            )
+        })?;
+
+        let win_tag = "dyn_win_state".to_string();
+        config.update_extension(|reg: &mut ProtoDecoderRegistry| {
+            register_window_udf_decoder(
+                reg,
+                "test.DynWin",
+                Some(1),
+                move |payload, _ctx| {
+                    assert_eq!(payload, b"win_payload");
+                    assert_eq!(win_tag, "dyn_win_state");
+                    Ok(Arc::new(WindowUDF::new_from_impl(StubWin(
+                        Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+                    ))))
+                },
+            )
+        })?;
+
+        let hof_tag = "dyn_hof_state".to_string();
+        config.update_extension(|reg: &mut ProtoDecoderRegistry| {
+            register_higher_order_udf_decoder(
+                reg,
+                "test.DynHof",
+                Some(1),
+                move |payload, _ctx| {
+                    assert_eq!(payload, b"hof_payload");
+                    assert_eq!(hof_tag, "dyn_hof_state");
+                    Ok(Arc::new(HigherOrderUDF::new_from_impl(StubHof(
+                        HigherOrderSignature::user_defined(Volatility::Immutable),
+                    ))))
+                },
+            )
+        })?;
+
+        let task_ctx = TaskContext::default().with_session_config(config);
+        let ctx = FunctionDecodeCtx::new(&task_ctx);
+
+        // Coexistence: both static and dynamic scalar decoders work.
+        let static_scalar = ctx.decode_scalar_udf(StubScalar::NAME, b"static_fn")?;
+        assert_eq!(static_scalar.name(), "static_fn");
+        let dyn_scalar = ctx.decode_scalar_udf("test.DynScalar", b"42")?;
+        assert_eq!(dyn_scalar.name(), "dyn_scalar:42");
+
+        let dyn_agg = ctx.decode_aggregate_udf("test.DynAgg", b"agg_payload")?;
+        assert_eq!(dyn_agg.name(), "stub_agg");
+
+        let dyn_win = ctx.decode_window_udf("test.DynWin", b"win_payload")?;
+        assert_eq!(dyn_win.name(), "stub_win");
+
+        let dyn_hof = ctx.decode_higher_order_udf("test.DynHof", b"hof_payload")?;
+        assert_eq!(dyn_hof.name(), "stub_hof");
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_udf_decoders_reject_collisions_and_empty_name() -> Result<()> {
+        let mut registry = ProtoDecoderRegistry::new();
+
+        // Empty name fails.
+        let err = register_scalar_udf_decoder(&mut registry, "", None, |_, _| {
+            not_impl_err!("unused")
+        })
+        .expect_err("empty name must fail");
+        assert!(err.to_string().contains("empty name"), "{err}");
+
+        // Same owner_id is idempotent; different owner_id collides.
+        register_scalar_udf_decoder(&mut registry, "test.DynOwned", Some(7), |_, _| {
+            not_impl_err!("unused")
+        })?;
+        register_scalar_udf_decoder(&mut registry, "test.DynOwned", Some(7), |_, _| {
+            not_impl_err!("unused")
+        })?;
+        let err = register_scalar_udf_decoder(
+            &mut registry,
+            "test.DynOwned",
+            Some(8),
+            |_, _| not_impl_err!("unused"),
+        )
+        .expect_err("different owner_id must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Anonymous -> anonymous collision fails.
+        register_scalar_udf_decoder(&mut registry, "test.DynDup", None, |_, _| {
+            not_impl_err!("unused")
+        })?;
+        let err =
+            register_scalar_udf_decoder(&mut registry, "test.DynDup", None, |_, _| {
+                not_impl_err!("unused")
+            })
+            .expect_err("duplicate dynamic name must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Static -> dynamic collision fails.
+        StubScalar::register_proto(&mut registry)?;
+        let err = register_scalar_udf_decoder(
+            &mut registry,
+            StubScalar::NAME,
+            Some(7),
+            |_, _| not_impl_err!("unused"),
+        )
+        .expect_err("dynamic colliding with static must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Dynamic -> static collision fails.
+        let mut registry2 = ProtoDecoderRegistry::new();
+        register_scalar_udf_decoder(
+            &mut registry2,
+            StubScalar::NAME,
+            Some(7),
+            |_, _| not_impl_err!("unused"),
+        )?;
+        let err = StubScalar::register_proto(&mut registry2)
+            .expect_err("static colliding with dynamic must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Same dynamic name across different UDF kinds does not collide.
+        register_aggregate_udf_decoder(&mut registry, "test.DynDup", None, |_, _| {
+            not_impl_err!("unused")
+        })?;
+        register_window_udf_decoder(&mut registry, "test.DynDup", None, |_, _| {
+            not_impl_err!("unused")
+        })?;
+        register_higher_order_udf_decoder(&mut registry, "test.DynDup", None, |_, _| {
+            not_impl_err!("unused")
+        })?;
         Ok(())
     }
 }

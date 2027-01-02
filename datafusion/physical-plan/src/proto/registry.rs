@@ -128,24 +128,82 @@ pub trait ExtensionPlanFromProto: ExecutionPlan + Sized {
     fn register_proto(registry: &mut ProtoDecoderRegistry) -> Result<()> {
         registry.register_decoder::<dyn ExecutionPlan, Self, ExecutionPlanDecoder>(
             Self::NAME,
-            Self::try_from_proto,
+            ExecutionPlanDecoder::Static(Self::try_from_proto),
         )
     }
 }
 
-/// How this facade stores a decoder in the shared registry: a function pointer
-/// to the monomorphized [`ExtensionPlanFromProto::try_from_proto`].
+/// Register a dynamic extension [`ExecutionPlan`] decoder in `registry` under
+/// `name`.
 ///
-/// Deliberately private, and the same type on both the
-/// [`ExtensionPlanFromProto::register_proto`] and the [`decode_execution_plan`] side.
-/// [`ExtensionPlanFromProto`] is the public contract and
-/// [`decode_execution_plan`] (hidden, internal to DataFusion) is the only way
-/// to invoke one, so this can
-/// become something else — a `dyn` decoder object, to admit stateful or
-/// closure decoders, which is what an FFI decoder needs — without a breaking
-/// change.
-type ExecutionPlanDecoder =
-    fn(&PhysicalPlanNode, &ExecutionPlanDecodeCtx<'_>) -> Result<Arc<dyn ExecutionPlan>>;
+/// `owner_id` identifies the caller for idempotent re-registration; see
+/// [`ProtoDecoderRegistry::register_dynamic_decoder`].
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn register_execution_plan_decoder<F>(
+    registry: &mut ProtoDecoderRegistry,
+    name: &str,
+    owner_id: Option<usize>,
+    decoder: F,
+) -> Result<()>
+where
+    F: Fn(
+            &PhysicalPlanNode,
+            &ExecutionPlanDecodeCtx<'_>,
+        ) -> Result<Arc<dyn ExecutionPlan>>
+        + Send
+        + Sync
+        + 'static,
+{
+    registry.register_dynamic_decoder::<dyn ExecutionPlan, ExecutionPlanDecoder>(
+        name,
+        owner_id,
+        ExecutionPlanDecoder::Dynamic(Box::new(decoder)),
+    )
+}
+
+/// How this facade stores a decoder in the shared registry: a plain function
+/// pointer for static [`ExtensionPlanFromProto`] registrations, or a boxed
+/// closure for dynamic registrations.
+///
+/// Deliberately private, and the same type on both registration and
+/// [`decode_execution_plan`].
+type DynamicExecutionPlanDecoderFn = Box<
+    dyn Fn(
+            &PhysicalPlanNode,
+            &ExecutionPlanDecodeCtx<'_>,
+        ) -> Result<Arc<dyn ExecutionPlan>>
+        + Send
+        + Sync,
+>;
+
+enum ExecutionPlanDecoder {
+    Static(
+        fn(
+            &PhysicalPlanNode,
+            &ExecutionPlanDecodeCtx<'_>,
+        ) -> Result<Arc<dyn ExecutionPlan>>,
+    ),
+    Dynamic(DynamicExecutionPlanDecoderFn),
+}
+
+impl ExecutionPlanDecoder {
+    fn call(
+        &self,
+        node: &PhysicalPlanNode,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match self {
+            Self::Static(f) => f(node, ctx),
+            Self::Dynamic(f) => f(node, ctx),
+        }
+    }
+}
 
 /// Decode `node` with the extension plan decoder registered under the name
 /// `node` carries.
@@ -171,7 +229,7 @@ pub fn decode_execution_plan(
 ) -> Option<Result<Arc<dyn ExecutionPlan>>> {
     let name = plan_name(node)?;
     let decoder = registry.decoder::<dyn ExecutionPlan, ExecutionPlanDecoder>(name)?;
-    Some(decoder(node, ctx))
+    Some(decoder.call(node, ctx))
 }
 
 /// Every extension plan name registered in `registry`, in arbitrary order.
@@ -297,6 +355,150 @@ mod tests {
             execution_plan_names(&registry).collect::<Vec<_>>(),
             vec![RegisteredExec::NAME]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_closure_decoder_captures_state_and_coexists_with_static() -> Result<()> {
+        use crate::proto_test_util::StubPlanDecoder;
+        use datafusion_proto_models::protobuf::PhysicalExtensionNode;
+
+        let mut registry = ProtoDecoderRegistry::new();
+        RegisteredExec::register_proto(&mut registry)?;
+
+        let prefix = "runtime-state".to_string();
+        register_execution_plan_decoder(
+            &mut registry,
+            "test.DynamicPlan",
+            Some(1),
+            move |node, ctx| {
+                let Some(PhysicalPlanType::Extension(extension)) =
+                    node.physical_plan_type.as_ref()
+                else {
+                    unreachable!("test sends an Extension node");
+                };
+                let children = ctx.decode_children(&extension.inputs)?;
+                let payload = String::from_utf8_lossy(&extension.node);
+                Ok(Arc::new(RegisteredExec::new(
+                    format!("{prefix}:{payload}"),
+                    children,
+                )))
+            },
+        )?;
+
+        let stub_decoder = StubPlanDecoder::ok();
+        let ctx = ExecutionPlanDecodeCtx::new(&stub_decoder);
+
+        let dyn_node = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(
+                PhysicalExtensionNode {
+                    node: b"hello".to_vec(),
+                    inputs: vec![],
+                    plan_name: Some("test.DynamicPlan".to_string()),
+                },
+            )),
+        };
+        let decoded_dyn = decode_execution_plan(&registry, &dyn_node, &ctx)
+            .expect("dynamic plan decoder must match")?;
+        let dyn_plan = decoded_dyn
+            .downcast_ref::<RegisteredExec>()
+            .expect("must decode to RegisteredExec");
+        assert_eq!(dyn_plan.payload, "runtime-state:hello");
+
+        let static_node = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(
+                PhysicalExtensionNode {
+                    node: b"world".to_vec(),
+                    inputs: vec![],
+                    plan_name: Some(RegisteredExec::NAME.to_string()),
+                },
+            )),
+        };
+        let decoded_static = decode_execution_plan(&registry, &static_node, &ctx)
+            .expect("static plan decoder must match")?;
+        let static_plan = decoded_static
+            .downcast_ref::<RegisteredExec>()
+            .expect("must decode to RegisteredExec");
+        assert_eq!(static_plan.payload, "world");
+
+        let mut names: Vec<&str> = execution_plan_names(&registry).collect();
+        names.sort_unstable();
+        let mut expected = vec!["test.DynamicPlan", RegisteredExec::NAME];
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_decoder_rejects_collisions_and_empty_name() -> Result<()> {
+        use datafusion_common::not_impl_err;
+
+        let mut registry = ProtoDecoderRegistry::new();
+
+        // Empty name fails.
+        let err = register_execution_plan_decoder(&mut registry, "", None, |_, _| {
+            not_impl_err!("unused")
+        })
+        .expect_err("empty name must fail");
+        assert!(err.to_string().contains("empty name"), "{err}");
+
+        // Same owner_id is idempotent.
+        register_execution_plan_decoder(
+            &mut registry,
+            "test.DynOwned",
+            Some(7),
+            |_, _| not_impl_err!("unused"),
+        )?;
+        register_execution_plan_decoder(
+            &mut registry,
+            "test.DynOwned",
+            Some(7),
+            |_, _| not_impl_err!("unused"),
+        )?;
+        let err = register_execution_plan_decoder(
+            &mut registry,
+            "test.DynOwned",
+            Some(8),
+            |_, _| not_impl_err!("unused"),
+        )
+        .expect_err("different owner_id must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Anonymous -> anonymous collision fails.
+        register_execution_plan_decoder(&mut registry, "test.DynPlan", None, |_, _| {
+            not_impl_err!("unused")
+        })?;
+        let err = register_execution_plan_decoder(
+            &mut registry,
+            "test.DynPlan",
+            None,
+            |_, _| not_impl_err!("unused"),
+        )
+        .expect_err("duplicate dynamic name must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Static -> dynamic collision fails.
+        RegisteredExec::register_proto(&mut registry)?;
+        let err = register_execution_plan_decoder(
+            &mut registry,
+            RegisteredExec::NAME,
+            Some(7),
+            |_, _| not_impl_err!("unused"),
+        )
+        .expect_err("dynamic colliding with static must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        // Dynamic -> static collision fails.
+        let mut registry2 = ProtoDecoderRegistry::new();
+        register_execution_plan_decoder(
+            &mut registry2,
+            RegisteredExec::NAME,
+            Some(7),
+            |_, _| not_impl_err!("unused"),
+        )?;
+        let err = RegisteredExec::register_proto(&mut registry2)
+            .expect_err("static colliding with dynamic must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
         Ok(())
     }
 }

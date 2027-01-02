@@ -31,12 +31,22 @@ use std::sync::Arc;
 
 use datafusion_common::{Result, config_err};
 
+/// Identity used to distinguish idempotent re-registration from a genuine name
+/// collision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderIdentity {
+    Static(TypeId),
+    Dynamic(usize),
+    Anonymous,
+}
+
 /// One registered decoder, plus the identity that makes re-registering the
-/// same type a no-op while a genuine name collision is an error.
+/// same static type or dynamic owner a no-op while a genuine name collision is
+/// an error.
 #[derive(Clone)]
 struct Registered {
     decoder: Arc<dyn Any + Send + Sync>,
-    type_id: TypeId,
+    identity: DecoderIdentity,
     type_name: &'static str,
 }
 
@@ -97,7 +107,7 @@ impl ProtoDecoderRegistry {
     {
         let registered = Registered {
             decoder: Arc::new(decoder),
-            type_id: TypeId::of::<T>(),
+            identity: DecoderIdentity::Static(TypeId::of::<T>()),
             type_name: type_name::<T>(),
         };
         if name.is_empty() {
@@ -115,9 +125,11 @@ impl ProtoDecoderRegistry {
                 entry.insert(registered);
                 Ok(())
             }
-            // Re-registering the same type is a no-op: sessions are often
-            // configured by more than one layer of an application.
-            Entry::Occupied(entry) if entry.get().type_id == registered.type_id => Ok(()),
+            // Re-registering the same static type is a no-op: sessions are
+            // often configured by more than one layer of an application.
+            Entry::Occupied(entry) if entry.get().identity == registered.identity => {
+                Ok(())
+            }
             Entry::Occupied(entry) => config_err!(
                 "Extension {} name '{}' is already registered by {}, cannot register {}. \
                  Namespace the name with the owning crate to avoid the collision.",
@@ -125,6 +137,72 @@ impl ProtoDecoderRegistry {
                 entry.key().1,
                 entry.get().type_name,
                 registered.type_name
+            ),
+        }
+    }
+
+    /// Register a dynamic `decoder` under `name`, for extensions dispatched as `Kind`.
+    ///
+    /// `owner_id` identifies the caller (for example, a foreign library's marker
+    /// address). Re-registering the same `(Kind, name)` with the same
+    /// `Some(owner_id)` is a no-op. A different `owner_id`, `None` (anonymous),
+    /// or a static type under the same `(Kind, name)` returns an error. `D` is
+    /// the decoder type that the matching [`decoder`](Self::decoder) call must
+    /// name.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn register_dynamic_decoder<Kind, D>(
+        &mut self,
+        name: &str,
+        owner_id: Option<usize>,
+        decoder: D,
+    ) -> Result<()>
+    where
+        Kind: ?Sized + 'static,
+        D: Any + Send + Sync,
+    {
+        if name.is_empty() {
+            return config_err!(
+                "Cannot register a dynamic extension {} decoder under an empty name",
+                kind_label::<Kind>()
+            );
+        }
+        let identity = match owner_id {
+            Some(id) => DecoderIdentity::Dynamic(id),
+            None => DecoderIdentity::Anonymous,
+        };
+        match self
+            .decoders
+            .entry((TypeId::of::<Kind>(), name.to_string()))
+        {
+            Entry::Vacant(entry) => {
+                entry.insert(Registered {
+                    decoder: Arc::new(decoder),
+                    identity,
+                    type_name: "dynamic decoder",
+                });
+                Ok(())
+            }
+            Entry::Occupied(entry)
+                if matches!(
+                    (entry.get().identity, identity),
+                    (DecoderIdentity::Dynamic(a), DecoderIdentity::Dynamic(b)) if a == b
+                ) =>
+            {
+                Ok(())
+            }
+            Entry::Occupied(entry) => config_err!(
+                "Extension {} name '{}' is already registered by {}, cannot register \
+                 dynamic decoder. Namespace the name with the owning crate to avoid \
+                 the collision.",
+                kind_label::<Kind>(),
+                entry.key().1,
+                entry.get().type_name
             ),
         }
     }
@@ -310,5 +388,147 @@ mod tests {
         // means the caller asked the wrong facade.
         assert!(registry.decoder::<dyn Plan, ExprDecoder>("one").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn register_dynamic_decoder_supports_stateful_closures() -> Result<()> {
+        type DynamicPlanDecoder = Box<dyn Fn(u8) -> u8 + Send + Sync>;
+
+        let offset = 10u8;
+        let mut registry = ProtoDecoderRegistry::new();
+        registry.register_dynamic_decoder::<dyn Plan, DynamicPlanDecoder>(
+            "a-crate.DynamicPlan",
+            None,
+            Box::new(move |v| v + offset),
+        )?;
+
+        let decoder = registry
+            .decoder::<dyn Plan, DynamicPlanDecoder>("a-crate.DynamicPlan")
+            .expect("the dynamic decoder must be registered");
+        assert_eq!(decoder(7), 17);
+        assert_eq!(
+            registry.names::<dyn Plan>().collect::<Vec<_>>(),
+            vec!["a-crate.DynamicPlan"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn register_dynamic_decoder_is_idempotent_for_same_owner_id() -> Result<()> {
+        let mut registry = ProtoDecoderRegistry::new();
+        registry.register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+            "dyn.Owned",
+            Some(42),
+            plan_decoder,
+        )?;
+        registry.register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+            "dyn.Owned",
+            Some(42),
+            other_plan_decoder,
+        )?;
+
+        assert_eq!(registry.names::<dyn Plan>().count(), 1);
+        assert_eq!(
+            registry
+                .decoder::<dyn Plan, PlanDecoder>("dyn.Owned")
+                .unwrap()(5),
+            5
+        );
+
+        let err = registry
+            .register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+                "dyn.Owned",
+                Some(99),
+                other_plan_decoder,
+            )
+            .expect_err("different owner_id must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        let err = registry
+            .register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+                "dyn.Owned",
+                None,
+                other_plan_decoder,
+            )
+            .expect_err("anonymous colliding with owned must fail");
+        assert!(err.to_string().contains("already registered"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn register_dynamic_decoder_rejects_duplicate_and_colliding_names() -> Result<()> {
+        let mut registry = ProtoDecoderRegistry::new();
+        registry.register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+            "dyn.One",
+            None,
+            plan_decoder,
+        )?;
+
+        // Anonymous -> anonymous collision fails even with the same decoder type.
+        let err = registry
+            .register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+                "dyn.One",
+                None,
+                other_plan_decoder,
+            )
+            .expect_err("duplicate dynamic name must fail");
+        assert!(
+            err.to_string().contains("already registered"),
+            "unexpected error: {err}"
+        );
+
+        // Dynamic -> static collision fails.
+        let err = registry
+            .register_decoder::<dyn Plan, OnePlan, PlanDecoder>("dyn.One", plan_decoder)
+            .expect_err("static colliding with dynamic must fail");
+        assert!(
+            err.to_string().contains("already registered")
+                && err.to_string().contains("dynamic decoder"),
+            "unexpected error: {err}"
+        );
+
+        // Static -> dynamic collision fails (both owned and anonymous).
+        registry.register_decoder::<dyn Plan, OnePlan, PlanDecoder>(
+            "static.One",
+            plan_decoder,
+        )?;
+        let err = registry
+            .register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+                "static.One",
+                Some(7),
+                other_plan_decoder,
+            )
+            .expect_err("owned dynamic colliding with static must fail");
+        assert!(
+            err.to_string().contains("already registered")
+                && err.to_string().contains("OnePlan"),
+            "unexpected error: {err}"
+        );
+        let err = registry
+            .register_dynamic_decoder::<dyn Plan, PlanDecoder>(
+                "static.One",
+                None,
+                other_plan_decoder,
+            )
+            .expect_err("anonymous dynamic colliding with static must fail");
+        assert!(
+            err.to_string().contains("already registered")
+                && err.to_string().contains("OnePlan"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn register_dynamic_decoder_rejects_an_empty_name() {
+        let mut registry = ProtoDecoderRegistry::new();
+        let err = registry
+            .register_dynamic_decoder::<dyn Plan, PlanDecoder>("", None, plan_decoder)
+            .expect_err("an empty name must fail");
+        assert!(
+            err.to_string().contains("empty name"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(registry.names::<dyn Plan>().count(), 0);
     }
 }
