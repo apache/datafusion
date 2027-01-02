@@ -8,6 +8,7 @@ use super::*;
 use arrow::array::AsArray;
 use arrow::datatypes::Metadata;
 use datafusion::datasource::MemTable;
+use datafusion_common::test_util::batches_to_string;
 use datafusion_common::{
     DataFusionError, ParamValues, ScalarValue, metadata::ScalarAndMetadata,
 };
@@ -1364,6 +1365,59 @@ async fn bounded_window_agg_many_empty_batches() -> Result<()> {
     | 1 | 10 | 1   |
     | 1 | 20 | 2   |
     +---+----+-----+
+    ");
+    Ok(())
+}
+
+/// Regression test for https://github.com/apache/datafusion/issues/28880.
+///
+/// Splitting a `MemTable` into more partitions must keep its declared order,
+/// so that reading it in that order needs a merge but no sort.
+#[tokio::test]
+async fn repartitioned_mem_table_keeps_declared_order() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let batch = |values: Vec<i64>| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(values))],
+        )
+    };
+    // Each partition is sorted, and their ranges overlap
+    let partitions = vec![
+        vec![batch(vec![0, 2])?, batch(vec![4, 6])?],
+        vec![batch(vec![1, 3])?, batch(vec![5, 7])?],
+    ];
+    let table = MemTable::try_new(Arc::clone(&schema), partitions)?
+        .with_sort_order(vec![vec![col("a").sort(true, false)]]);
+
+    // The table is only split if it has more rows than one batch
+    let config = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(2);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_table("t", Arc::new(table))?;
+
+    let df = ctx.sql("SELECT a FROM t ORDER BY a").await?;
+    let plan = df.clone().create_physical_plan().await?;
+    assert_snapshot!(displayable(plan.as_ref()).indent(false), @r"
+    SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1], output_ordering=a@0 ASC NULLS LAST
+    ");
+
+    let results = df.collect().await?;
+    assert_snapshot!(batches_to_string(&results), @r"
+    +---+
+    | a |
+    +---+
+    | 0 |
+    | 1 |
+    | 2 |
+    | 3 |
+    | 4 |
+    | 5 |
+    | 6 |
+    | 7 |
+    +---+
     ");
     Ok(())
 }
