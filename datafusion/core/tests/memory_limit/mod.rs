@@ -1521,6 +1521,50 @@ async fn aggregate_adapter_charges_retained_indices_once() -> Result<()> {
     Ok(())
 }
 
+/// Multi-partition `array_agg` under a tight `GreedyMemoryPool` where sibling
+/// partitions consume almost the entire pool while another partition replays
+/// spilled aggregate runs (issue #28122).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregate_spill_replay_under_greedy_pool_contention() -> Result<()> {
+    let sql = "SELECT count(*), sum(n) FROM ( \
+                 SELECT k, cardinality(array_agg(s)) AS n FROM ( \
+                   SELECT v % 64 AS k, lpad(CAST(v AS VARCHAR), 12, 'x') AS s \
+                   FROM generate_series(0, 399999) AS t(v)) \
+                 GROUP BY k)";
+
+    for &pool_mb in &[4_usize, 6] {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_mb * 1024 * 1024)))
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory),
+            )
+            .build_arc()?;
+        let config = SessionConfig::new().with_target_partitions(4);
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let batches = collect_batches(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert!(
+            plan_spill_count(plan.as_ref()) > 0,
+            "expected aggregate spill at pool={pool_mb}MiB"
+        );
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        let sum = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 64);
+        assert_eq!(sum, 400_000);
+    }
+    Ok(())
+}
+
 /// Run the query with the specified memory limit,
 /// and verifies the expected errors are returned
 #[derive(Clone, Debug)]

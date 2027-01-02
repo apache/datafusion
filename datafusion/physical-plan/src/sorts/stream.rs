@@ -401,22 +401,7 @@ impl IncrementalSortIterator {
         else {
             return indices.len();
         };
-        if let Some(row_bytes) = row_sizes.fixed() {
-            return (max_batch_bytes / row_bytes.max(1))
-                .max(1)
-                .min(indices.len());
-        }
-        if row_sizes.max_row().saturating_mul(indices.len()) <= max_batch_bytes {
-            return indices.len();
-        }
-        let mut bytes = 0;
-        for (rows, &row) in indices.iter().enumerate() {
-            bytes += row_sizes.row(row as usize);
-            if rows > 0 && bytes > max_batch_bytes {
-                return rows;
-            }
-        }
-        indices.len()
+        row_sizes.rows_within(indices.iter().map(|&row| row as usize), max_batch_bytes)
     }
 }
 
