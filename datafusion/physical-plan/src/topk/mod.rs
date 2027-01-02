@@ -491,7 +491,12 @@ impl TopK {
             self.heap.maybe_compact()?;
 
             // update memory reservation
-            self.reservation.try_resize(self.size())?;
+            if let Err(refused) = self.reservation.try_resize(self.size()) {
+                // A stored batch can be a slice that keeps a much larger batch alive.
+                // The copy can overflow small dictionary keys; report the cause instead.
+                self.heap.compact().map_err(|_| refused)?;
+                self.reservation.try_resize(self.size())?;
+            }
 
             // flag the topK as finished if we know that all
             // subsequent batches are guaranteed to be greater (by byte order, after row conversion) than the top K,
@@ -1053,7 +1058,7 @@ impl TopKHeap {
     /// Compact this heap, rewriting all stored batches into a single
     /// input batch
     pub fn maybe_compact(&mut self) -> Result<()> {
-        // Don't compact if there's only one batch (compacting into itself is pointless)
+        // A single batch is only compacted when a reservation is refused
         if self.store.len() <= 1 {
             return Ok(());
         }
@@ -1067,6 +1072,13 @@ impl TopKHeap {
         if total_rows <= num_rows * STORE_COMPACTION_RATIO {
             return Ok(());
         }
+
+        self.compact()
+    }
+
+    /// Rewrite all stored batches into a single batch of the heap's rows
+    fn compact(&mut self) -> Result<()> {
+        let num_rows = self.inner.len();
 
         // at first, compact the entire thing always into a new batch
         // (maybe we can get fancier in the future about ignoring
@@ -4080,6 +4092,112 @@ mod tests {
         )?;
 
         Ok((schema, topk))
+    }
+
+    /// A batch of 1M ascending values and a TopK of its 2 largest
+    fn make_topk_with_memory_limit(
+        limit: impl Fn(&RecordBatch) -> usize,
+    ) -> Result<(RecordBatch, TopK)> {
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1_000_000));
+        let batch = RecordBatch::try_from_iter([("a", values)])?;
+        let schema = batch.schema();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit(&batch), 1.0)
+            .build_arc()?;
+        let topk = TopK::try_new(
+            0,
+            Arc::clone(&schema),
+            vec![],
+            LexOrdering::from([PhysicalSortExpr::new_default(col("a", &schema)?).desc()]),
+            2,
+            8192,
+            runtime,
+            &ExecutionPlanMetricsSet::new(),
+            make_topk_filter(),
+        )?;
+        Ok((batch, topk))
+    }
+
+    /// Slices of one large batch keep all of it alive, and each output partition's
+    /// TopK reserves it again.
+    #[tokio::test]
+    async fn test_topk_copies_rows_of_a_slice_when_memory_is_short() -> Result<()> {
+        let (batch, mut topk) =
+            make_topk_with_memory_limit(|batch| get_record_batch_memory_size(batch) / 2)?;
+        // The last slice replaces only one of the two rows
+        for (offset, len) in [(0, 8192), (500_000, 8192), (508_192, 1)] {
+            topk.insert_batch(batch.slice(offset, len))?;
+        }
+        let results: Vec<_> = topk.emit()?.try_collect().await?;
+        assert_batches_eq!(
+            [
+                "+--------+",
+                "| a      |",
+                "+--------+",
+                "| 508192 |",
+                "| 508191 |",
+                "+--------+"
+            ],
+            &results
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_topk_fails_when_copied_rows_do_not_fit() -> Result<()> {
+        let (batch, mut topk) = make_topk_with_memory_limit(|_| 1024)?;
+        let err = topk.insert_batch(batch.slice(0, 8192)).unwrap_err();
+        assert!(matches!(
+            err.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        // It copied the two rows before giving up
+        assert_eq!(topk.heap.store.total_rows, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_topk_reports_refusal_when_copy_fails() -> Result<()> {
+        // 100 values per batch fit `Int8` keys, the 200 kept rows do not
+        let batch = |start: i32| {
+            let values = StringArray::from_iter_values(
+                (start..start + 100).map(|i| i.to_string()),
+            );
+            let keys = arrow::array::Int8Array::from_iter_values(0..100);
+            let dict: ArrayRef =
+                Arc::new(arrow::array::DictionaryArray::new(keys, Arc::new(values)));
+            let sort: ArrayRef =
+                Arc::new(Int32Array::from_iter_values(start..start + 100));
+            RecordBatch::try_from_iter([("a", sort), ("d", dict)])
+        };
+        let schema = batch(0)?.schema();
+        let limit = 10 * 1024 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let mut topk = TopK::try_new(
+            0,
+            Arc::clone(&schema),
+            vec![],
+            LexOrdering::from([PhysicalSortExpr::new_default(col("a", &schema)?)]),
+            200,
+            8192,
+            Arc::clone(&runtime),
+            &ExecutionPlanMetricsSet::new(),
+            make_topk_filter(),
+        )?;
+        topk.insert_batch(batch(0)?)?;
+        let other = MemoryConsumer::new("other").register(&runtime.memory_pool);
+        other.try_grow(limit - runtime.memory_pool.reserved())?;
+
+        let err = topk.insert_batch(batch(100)?).unwrap_err();
+        assert!(matches!(
+            err.find_root(),
+            DataFusionError::ResourcesExhausted(_)
+        ));
+        // The copy failed, so both input batches are still stored
+        assert_eq!(topk.heap.store.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]
