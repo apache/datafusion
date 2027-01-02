@@ -3,17 +3,18 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, Int32Array, ListArray, MapArray,
-    StringArray, StringViewArray, StructArray,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int32Array,
+    ListArray, MapArray, StringArray, StringViewArray, StructArray,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, Int32Type};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_expr::{ColumnarValue, Expr, ScalarFunctionArgs};
 use datafusion_functions_nested::map::map_udf;
+use datafusion_functions_nested::map_entries::map_entries_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
 use datafusion_functions_nested::planner::NestedFunctionPlanner;
 use rand::prelude::*;
@@ -325,5 +326,106 @@ fn bench_map_extract(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, criterion_benchmark, bench_map_extract);
+fn bench_map_entries(c: &mut Criterion) {
+    const ROWS: usize = 8192;
+    const WIDTH: usize = 16;
+    const TOTAL_ENTRIES: usize = ROWS * WIDTH;
+
+    let udf = map_entries_udf();
+    let config_options = Arc::new(ConfigOptions::default());
+    let mut group = c.benchmark_group("map_entries");
+
+    let values: ArrayRef =
+        Arc::new(Int32Array::from_iter_values(0..TOTAL_ENTRIES as i32));
+    let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(WIDTH, ROWS));
+
+    let make_map = |keys: ArrayRef, value_nullable: bool| -> ArrayRef {
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", keys.data_type().clone(), false)),
+                keys,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Int32, value_nullable)),
+                Arc::clone(&values),
+            ),
+        ]);
+        Arc::new(MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            offsets.clone(),
+            entries,
+            None,
+            false,
+        ))
+    };
+
+    let utf8_keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..TOTAL_ENTRIES).map(|i| format!("key_{}", i % WIDTH)),
+    ));
+
+    let dict_values_no_null = Arc::new(StringArray::from_iter_values(
+        (0..WIDTH).map(|i| format!("key_{i}")),
+    ));
+    let dict_keys_no_null =
+        Int32Array::from_iter_values((0..TOTAL_ENTRIES).map(|i| (i % WIDTH) as i32));
+    let dict_no_null: ArrayRef = Arc::new(
+        DictionaryArray::<Int32Type>::try_new(dict_keys_no_null, dict_values_no_null)
+            .unwrap(),
+    );
+
+    // Dictionary contains an unreferenced NULL at index 0; all key indices are 1..=WIDTH.
+    let dict_values_with_null = Arc::new(StringArray::from_iter(
+        std::iter::once(None).chain((0..WIDTH).map(|i| Some(format!("key_{i}")))),
+    ));
+    let dict_keys_with_null =
+        Int32Array::from_iter_values((0..TOTAL_ENTRIES).map(|i| (i % WIDTH + 1) as i32));
+    let dict_unreferenced_null: ArrayRef = Arc::new(
+        DictionaryArray::<Int32Type>::try_new(dict_keys_with_null, dict_values_with_null)
+            .unwrap(),
+    );
+
+    let cases = [
+        ("canonical/utf8", make_map(Arc::clone(&utf8_keys), true)),
+        ("canonical/dict_utf8_no_null", make_map(dict_no_null, true)),
+        (
+            "canonical/dict_utf8_unreferenced_null",
+            make_map(dict_unreferenced_null, true),
+        ),
+        (
+            "non_canonical/non_nullable_value",
+            make_map(utf8_keys, false),
+        ),
+    ];
+
+    for (name, map) in cases {
+        let arg = ColumnarValue::Array(map);
+        let arg_fields = vec![Field::new("arg", arg.data_type(), true).into()];
+        let return_type = udf.return_type(&[arg.data_type()]).unwrap();
+        let return_field = Arc::new(Field::new("result", return_type, true));
+
+        group.bench_function(BenchmarkId::new(name, format!("{ROWS}x{WIDTH}")), |b| {
+            b.iter(|| {
+                black_box(
+                    udf.invoke_with_args(ScalarFunctionArgs {
+                        args: vec![arg.clone()],
+                        arg_fields: arg_fields.clone(),
+                        number_rows: ROWS,
+                        return_field: Arc::clone(&return_field),
+                        config_options: Arc::clone(&config_options),
+                    })
+                    .unwrap(),
+                )
+            });
+        });
+    }
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    criterion_benchmark,
+    bench_map_extract,
+    bench_map_entries
+);
 criterion_main!(benches);

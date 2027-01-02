@@ -111,8 +111,12 @@ fn map_entries_inner(args: &[ArrayRef], item: &FieldRef) -> Result<ArrayRef> {
     let DataType::Struct(fields) = item.data_type() else {
         return internal_err!("map_entries list item must be a Struct");
     };
-    let (_, columns, nulls) = map.entries().clone().into_parts();
-    let entries = StructArray::try_new(fields.clone(), columns, nulls)?;
+    let entries = if map.entries().fields() == fields {
+        map.entries().clone()
+    } else {
+        let (_, columns, nulls) = map.entries().clone().into_parts();
+        StructArray::try_new(fields.clone(), columns, nulls)?
+    };
     Ok(Arc::new(ListArray::try_new(
         Arc::clone(item),
         map.offsets().clone(),
