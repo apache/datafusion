@@ -7,8 +7,7 @@
 //! This is the relocated body of `datafusion-proto`'s
 //! `serialize_file_scan_config` / `parse_protobuf_file_scan_config`, ported to
 //! ride the
-//! [`ExecutionPlanEncodeCtx`](datafusion_physical_plan::proto::ExecutionPlanEncodeCtx) /
-//! [`ExecutionPlanDecodeCtx`](datafusion_physical_plan::proto::ExecutionPlanDecodeCtx)
+//! [`ExecutionPlanEncodeCtx`] / [`ExecutionPlanDecodeCtx`]
 //! instead of the raw `PhysicalExtensionCodec` +
 //! `PhysicalProtoConverterExtension`. Every file scan (CSV, JSON, Arrow,
 //! Parquet, Avro) encodes its shared part with [`FileScanConfig::try_to_proto`]

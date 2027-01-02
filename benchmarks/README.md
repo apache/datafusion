@@ -756,6 +756,27 @@ NAJ_ROWS=20000 ./bench.sh run null_aware_join
 cargo run --release --bin benchmark_runner -- null_aware_join -r 20000
 ```
 
+## Range Exists
+
+EXISTS / NOT EXISTS subqueries correlated by a single range predicate
+(`l.a < r.b`), planned as semi, anti and mark joins (see
+[#17427](https://github.com/apache/datafusion/issues/17427)). The tables are
+built inline by the load SQL and sized with `RE_L_ROWS`, `RE_R_ROWS` and
+`RE_RG_SIZE`. The plan is selected with the standard config variables.
+
+### Example Run
+
+```bash
+# Nested-loop join (default)
+./bench.sh run range_exists
+
+# Piecewise merge join
+DATAFUSION_OPTIMIZER_ENABLE_PIECEWISE_MERGE_JOIN=true ./bench.sh run range_exists
+
+# Subquery rewritten to a filter on its min or max
+DATAFUSION_OPTIMIZER_ENABLE_EXISTENCE_JOIN_TO_AGGREGATE=true ./bench.sh run range_exists
+```
+
 ## Sort Merge Join
 
 This benchmark focuses on the performance of queries with sort merge joins, minimizing other overheads such as scanning data sources or evaluating predicates.

@@ -17,15 +17,17 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::StreamExt;
 
 use super::aggregate_hash_table::ClusteredAggregateTableMetrics;
-use super::clustered_final_stream::ClusteredFinalAggregateStream;
+use super::clustered_final_stream::{ClusteredFinalAggregateStream, ReplayProgress};
 use super::order::GroupClusteringMode;
 use super::{AggregateExec, AggregateMode};
 use crate::SendableRecordBatchStream;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
-use crate::spill::gc_nested_arrays;
+use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
+use crate::spill::spilled_row_sizes::SpilledRowSizes;
+use crate::spill::{gc_columns, gc_nested_arrays};
 use crate::stream::RecordBatchStreamAdapter;
 
 /// Target size in bytes of the batches that spilling writes and replay
@@ -37,6 +39,13 @@ use crate::stream::RecordBatchStreamAdapter;
 /// with large state, such as `array_agg` over a low-cardinality key, would fit
 /// in a single batch.
 const SPILL_BATCH_TARGET_BYTES: usize = 1024 * 1024;
+
+/// Single in-progress sorted spill file populated across a replay pass.
+struct ActiveSortedSpill {
+    file: InProgressSpillFile,
+    max_record_batch_memory: usize,
+    max_batch_rows: usize,
+}
 
 /// Spill configuration and accumulated runs of one grouped aggregation stream.
 ///
@@ -117,6 +126,14 @@ pub(super) struct AggregateSpill {
     spill_manager: SpillManager,
     /// Spill runs waiting to be merged, all sorted by `spill_expr`.
     spills: Vec<SortedSpillFile>,
+    /// Open in-progress file used during replay to coalesce spilled batches into
+    /// one sorted run, avoiding multi-run merge memory on the next replay pass.
+    active_sorted_spill: Option<ActiveSortedSpill>,
+    /// Target byte budget per spilled/merged batch; halved when replay cannot admit
+    /// a multi-row merged batch under memory pressure.
+    spill_batch_target_bytes: usize,
+    /// Total state rows spilled into `spills` across this pass.
+    spilled_rows: usize,
     /// Minimum, across original runs, of each run's largest batch row count.
     min_spill_batch_rows: usize,
     /// Describes this stream's spill requests, and prefixes its internal errors.
@@ -131,7 +148,8 @@ impl AggregateSpill {
     /// contiguous. Spill files are sorted by those columns first, followed by
     /// the remaining ones. Existing output sort options are retained so replay
     /// preserves any advertised ordering as well as group clustering.
-    /// Full group clustering aggregates in bounded memory and never spills.
+    /// Full group clustering does not spill during normal execution, while
+    /// replay streams built via [`Self::into_replay_stream`] can spill.
     ///
     /// `spill_schema` is the schema of the intermediate state batches.
     #[expect(clippy::too_many_arguments)]
@@ -203,13 +221,61 @@ impl AggregateSpill {
             spill_expr,
             spill_manager,
             spills: vec![],
+            active_sorted_spill: None,
+            spill_batch_target_bytes: SPILL_BATCH_TARGET_BYTES,
+            spilled_rows: 0,
             min_spill_batch_rows: batch_size,
             label,
         })
     }
 
+    /// Creates a fresh empty spill context reusing this spill's ordering, schema,
+    /// metrics, and current batch byte budget for a replay pass.
+    fn new_empty_for_replay(&self) -> Self {
+        let spill_manager = SpillManager::new(
+            self.context.runtime_env(),
+            self.spill_manager.metrics.clone(),
+            Arc::clone(self.spill_manager.schema()),
+        )
+        .with_compression_type(self.spill_manager.compression);
+        Self {
+            replay_agg: self.replay_agg.clone(),
+            context: Arc::clone(&self.context),
+            partition: self.partition,
+            batch_size: self.batch_size,
+            spill_expr: self.spill_expr.clone(),
+            spill_manager,
+            spills: vec![],
+            active_sorted_spill: None,
+            spill_batch_target_bytes: self.spill_batch_target_bytes,
+            spilled_rows: 0,
+            min_spill_batch_rows: self.batch_size,
+            label: self.label,
+        }
+    }
+
     pub(super) fn has_spills(&self) -> bool {
-        !self.spills.is_empty()
+        !self.spills.is_empty() || self.active_sorted_spill.is_some()
+    }
+
+    pub(super) fn spilled_rows(&self) -> usize {
+        self.spilled_rows
+    }
+
+    pub(super) fn max_record_batch_memory(&self) -> usize {
+        self.spills
+            .iter()
+            .map(|s| s.max_record_batch_memory)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Halve the target batch byte size after a multi-row replay batch is refused,
+    /// so subsequent spill writes and merges split oversized batches smaller.
+    pub(super) fn shrink_batch_target_bytes(&mut self, refused_batch_bytes: usize) {
+        self.spill_batch_target_bytes = self
+            .spill_batch_target_bytes
+            .min((refused_batch_bytes / 2).max(1));
     }
 
     /// Sorts `state_batch`, the intermediate state of all currently buffered
@@ -222,6 +288,7 @@ impl AggregateSpill {
         let Some(state_batch) = state_batch else {
             return Ok(());
         };
+        let rows = state_batch.num_rows();
 
         let mut max_batch_rows = 0;
         let sorted_iter = IncrementalSortIterator::new(
@@ -229,7 +296,7 @@ impl AggregateSpill {
             self.spill_expr.clone(),
             self.batch_size,
         )
-        .with_max_batch_bytes(SPILL_BATCH_TARGET_BYTES)
+        .with_max_batch_bytes(self.spill_batch_target_bytes)
         .inspect(|batch| {
             if let Ok(batch) = batch {
                 max_batch_rows = max_batch_rows.max(batch.num_rows());
@@ -250,8 +317,84 @@ impl AggregateSpill {
             file,
             max_record_batch_memory,
         });
+        self.spilled_rows = self.spilled_rows.saturating_add(rows);
         self.min_spill_batch_rows = self.min_spill_batch_rows.min(max_batch_rows);
 
+        Ok(())
+    }
+
+    /// Appends `state_batch` (already sorted by `spill_expr`) into a single
+    /// in-progress spill file for the current replay pass, splitting it into
+    /// chunks bounded by `batch_size` and `spill_batch_target_bytes` without
+    /// re-sorting or allocating a sort-index buffer.
+    ///
+    /// Replay consumes a globally sorted stream under [`GroupClusteringMode::Full`]
+    /// and flushes its table before spilling any later incoming batch, so both
+    /// table states and incoming batches are already ordered by `spill_expr`.
+    /// Appending to one file preserves global order and lets the next replay
+    /// pass stream directly from a single run without reserving multi-run merge
+    /// memory.
+    pub(super) fn append_sorted_spill(
+        &mut self,
+        state_batch: Option<RecordBatch>,
+    ) -> Result<()> {
+        let Some(state_batch) = state_batch else {
+            return Ok(());
+        };
+        let rows = state_batch.num_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+
+        let row_sizes = SpilledRowSizes::new(&state_batch);
+        let active = match self.active_sorted_spill.as_mut() {
+            Some(active) => active,
+            None => {
+                let file = self.spill_manager.create_in_progress_file(self.label)?;
+                self.active_sorted_spill.insert(ActiveSortedSpill {
+                    file,
+                    max_record_batch_memory: 0,
+                    max_batch_rows: 0,
+                })
+            }
+        };
+
+        let mut cursor = 0;
+        while cursor < rows {
+            let max_rows = self.batch_size.max(1).min(rows - cursor);
+            let chunk_rows = row_sizes
+                .rows_within(cursor..cursor + max_rows, self.spill_batch_target_bytes);
+
+            let slice = state_batch.slice(cursor, chunk_rows);
+            let chunk = if !row_sizes.compacted_columns().is_empty() {
+                gc_columns(&slice, row_sizes.compacted_columns())?
+            } else {
+                slice
+            };
+            let gc_sliced_size = active.file.append_batch(&chunk)?;
+            active.max_record_batch_memory =
+                active.max_record_batch_memory.max(gc_sliced_size);
+            active.max_batch_rows = active.max_batch_rows.max(chunk_rows);
+            cursor += chunk_rows;
+        }
+
+        self.spilled_rows = self.spilled_rows.saturating_add(rows);
+        Ok(())
+    }
+
+    /// Finalizes the single sorted replay spill file, if one was opened.
+    pub(super) fn finish_sorted_spill(&mut self) -> Result<()> {
+        let Some(mut active) = self.active_sorted_spill.take() else {
+            return Ok(());
+        };
+        let Some(file) = active.file.finish()? else {
+            return internal_err!("{}: produced an empty spill", self.label);
+        };
+        self.spills.push(SortedSpillFile {
+            file,
+            max_record_batch_memory: active.max_record_batch_memory,
+        });
+        self.min_spill_batch_rows = self.min_spill_batch_rows.min(active.max_batch_rows);
         Ok(())
     }
 
@@ -284,17 +427,41 @@ impl AggregateSpill {
         metrics: ClusteredAggregateTableMetrics,
         reservation: MemoryReservation,
     ) -> Result<SendableRecordBatchStream> {
+        self.into_replay_stream_with_state(baseline_metrics, metrics, reservation, 0)
+    }
+
+    pub(super) fn into_replay_stream_with_state(
+        self,
+        baseline_metrics: &BaselineMetrics,
+        metrics: ClusteredAggregateTableMetrics,
+        reservation: MemoryReservation,
+        stalled_replay_passes: usize,
+    ) -> Result<SendableRecordBatchStream> {
+        let prev_max_batch_memory = self.max_record_batch_memory();
+        let replay_spill = self
+            .context
+            .runtime_env()
+            .disk_manager
+            .tmp_files_enabled()
+            .then(|| Box::new(self.new_empty_for_replay()));
         let Self {
             replay_agg,
             context,
-            partition,
+            partition: _,
             batch_size,
             spill_expr,
             spill_manager,
             spills,
+            active_sorted_spill,
+            spill_batch_target_bytes,
+            spilled_rows: _,
             min_spill_batch_rows,
             label: _,
         } = self;
+        debug_assert!(
+            active_sorted_spill.is_none(),
+            "active sorted spill must be finalized before replay"
+        );
 
         let spill_schema = Arc::clone(spill_manager.schema());
         // The merge and replay table are two components of the same aggregate
@@ -308,7 +475,7 @@ impl AggregateSpill {
             .with_expressions(&spill_expr)
             .with_metrics(baseline_metrics.intermediate())
             .with_batch_size(batch_size)
-            .with_max_batch_bytes(Some(SPILL_BATCH_TARGET_BYTES))
+            .with_max_batch_bytes(Some(spill_batch_target_bytes))
             .with_reservation(merge_reservation)
             .with_replay_headroom()
             .with_intermediate_merge_sizing(Some(min_spill_batch_rows))
@@ -322,15 +489,14 @@ impl AggregateSpill {
             merged.schema(),
             merged.map(|batch| gc_nested_arrays(&batch?)),
         ));
-        let replay = ClusteredFinalAggregateStream::new_with_input_and_metrics(
+        let replay = ClusteredFinalAggregateStream::new_for_replay(
             &replay_agg,
             &context,
-            partition,
             merged,
-            &GroupClusteringMode::Full,
             baseline_metrics.clone(),
             metrics,
-            None,
+            replay_spill,
+            ReplayProgress::new(prev_max_batch_memory, stalled_replay_passes),
             reservation,
         )?;
         Ok(replay.into_stream())

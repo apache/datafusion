@@ -39,4 +39,5 @@ ignore-interior-mutability = [
     "bytes::Bytes",
     "datafusion_common::DFSchema",
     "datafusion_common::ScalarValue",
+    "datafusion_common::scalar::ScalarValue",
 ]

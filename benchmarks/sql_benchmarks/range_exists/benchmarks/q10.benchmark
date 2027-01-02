@@ -1,0 +1,11 @@
+subgroup anti
+
+template sql_benchmarks/range_exists/range_exists.benchmark.template
+NAME=q10_anti_none
+DATASET=clustered
+
+run
+-- NOT EXISTS where nothing matches, so all of l is kept.
+SELECT count(*) AS n, coalesce(sum(v), 0) AS v_sum
+FROM l
+WHERE NOT EXISTS (SELECT 1 FROM r WHERE l.a < r.b_none);

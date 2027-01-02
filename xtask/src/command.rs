@@ -651,12 +651,17 @@ fn executable_exists(name: &OsStr) -> bool {
 
 fn executable_in(directory: &Path, name: &OsStr) -> bool {
     let candidate = directory.join(name);
-    if is_executable_file(&candidate) {
-        return true;
+
+    #[cfg(not(windows))]
+    {
+        is_executable_file(&candidate)
     }
 
     #[cfg(windows)]
     {
+        if is_executable_file(&candidate) {
+            return true;
+        }
         if Path::new(name).extension().is_some() {
             return false;
         }
@@ -668,9 +673,6 @@ fn executable_in(directory: &Path, name: &OsStr) -> bool {
             )
         })
     }
-
-    #[cfg(not(windows))]
-    false
 }
 
 fn is_executable_file(path: &Path) -> bool {
